@@ -1,0 +1,43 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+test = "test"
+script = "script"
+solc_version = "0.8.26"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 44444444
+via_ir = true
+ffi = false
+fs_permissions = [{ access = "read", path = "./" }]
+
+# Uniswap v4 needs cancun (transient storage) and a recent solc.
+# remappings live in remappings.txt
+#
+# DO NOT REVERT via_ir / optimizer_runs. Rationale below; both values match v4-core / v4-periphery.
+#   via_ir = true        : required. At via_ir = false the build fails "Stack too deep" at
+#                          LaunchHook.sol fillWithCrossing(...) on the audit-critical swap path.
+#   optimizer_runs       : 44444444, NOT 1000. With via_ir = true at 1000 runs the build fails
+#                          INSIDE v4-core ("Yul exception: Variable memPtr_1 is 1 too deep in the
+#                          stack", Pool.swap).
+# Both values are exactly what lib/v4-core/foundry.toml and lib/v4-periphery/foundry.toml use, so
+# we compile v4 the way Uniswap compiles v4, which is what an auditor will do. Changing either
+# changes codegen, gas, and bytecode size (EIP-170 margin), and breaks the build outright.
+
+[fuzz]
+runs = 512
+max_test_rejects = 500000
+
+[invariant]
+runs = 256
+depth = 64
+fail_on_revert = false
+call_override = false
+
+[profile.ci.fuzz]
+runs = 5000
+
+[profile.ci.invariant]
+runs = 1000
+depth = 128

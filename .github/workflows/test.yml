@@ -1,0 +1,45 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  FOUNDRY_PROFILE: ci
+
+jobs:
+  test:
+    name: forge fmt + build + test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
+
+      - name: Install dependencies (pinned)
+        run: |
+          forge install foundry-rs/forge-std@a6d71da563bbb8d6eef8fbec3a16c61c603d2764
+          forge install Uniswap/v4-core@d153b048868a60c2403a3ef5b2301bb247884d46
+          forge install Uniswap/v4-periphery@7ebd04b161745b75ed0c24ba2df3bc7c25f65606
+          forge install OpenZeppelin/openzeppelin-contracts@fcbae5394ae8ad52d8e580a3477db99814b9d565
+          forge install OpenZeppelin/openzeppelin-contracts-upgradeable@aa677e9d28ed78fc427ec47ba2baef2030c58e7c
+          forge install OpenZeppelin/uniswap-hooks@acbd604c409a827f7f98c9517236da860c4fca1a
+          forge install transmissions11/solmate@4b47a19038b798b4a33d9749d25e570443520647
+          forge install Uniswap/permit2@cc56ad0f3439c502c246fc5cfcc3db92bb8b7219
+
+      - name: Check formatting
+        run: forge fmt --check
+
+      - name: Build
+        run: forge build
+
+      - name: Test
+        run: forge test -vvv

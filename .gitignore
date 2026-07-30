@@ -1,0 +1,27 @@
+# Foundry
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+contracts/lib/
+
+# Node / client / runtime
+node_modules/
+dist/
+build/
+.next/
+runtime/subgraph/build/
+runtime/subgraph/generated/
+client/.vite/
+
+# env / secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.key
+deployer.json
+
+# OS / editor
+.DS_Store
+*.log
+.idea/
+.vscode/
