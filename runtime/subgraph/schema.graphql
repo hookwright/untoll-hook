@@ -1,0 +1,183 @@
+# LaunchHook subgraph schema.
+# Entities mirror contracts/src/interfaces/Events.sol so the UI, aggregators, and this
+# subgraph agree on names (spec 1.9: the safety story is machine-readable). Testnet only.
+# TESTNET ONLY.
+
+# ---------------------------------------------------------------------------------------
+# Launch: one per pool, the aggregate root the UI reads for the feed and the trade header.
+# id = poolId (bytes32 hex). Phase is stored as an int mirroring ILaunchHook.Phase
+# (0 Bonding, 1 Graduating, 2 Graduated).
+# ---------------------------------------------------------------------------------------
+type Launch @entity {
+  id: ID! # poolId
+  poolId: Bytes!
+  token: Bytes!
+  creator: Bytes!
+  name: String!
+  symbol: String!
+
+  phase: Int! # 0 Bonding | 1 Graduating | 2 Graduated
+  graduationTarget: BigInt!
+  quoteRaised: BigInt! # running total, updated per trade
+  creatorAllocationBps: Int! # disclosed pre-mint, from LaunchInitialized
+
+  # curve / anti-sniper config (from the launch registration; see handoff note in mappings)
+  tradeFeeBps: Int!
+  snipeWindow: BigInt!
+  snipeStartBps: Int!
+  perWalletCapBps: Int!
+
+  # graduation facts (null until Graduated)
+  graduatedAt: BigInt
+  polQuoteSeeded: BigInt
+  polTokensSeeded: BigInt
+  mintRenounced: Boolean!
+
+  # cumulative fee split (sum of FeeSplit buckets over the launch's life)
+  totalFees: BigInt!
+  feeToTreasury: BigInt!
+  feeToCreator: BigInt!
+  feeToRewards: BigInt!
+  feeToSink: BigInt!
+
+  # volume + counters
+  totalVolume: BigInt! # cumulative quote volume
+  tradeCount: Int!
+
+  launchBlock: BigInt!
+  createdAt: BigInt!
+
+  # reverse lookups
+  trades: [Trade!]! @derivedFrom(field: "launch")
+  feeSplits: [FeeSplit!]! @derivedFrom(field: "launch")
+  rewardClaims: [RewardClaim!]! @derivedFrom(field: "launch")
+  creatorClaims: [CreatorClaim!]! @derivedFrom(field: "launch")
+  activities: [Activity!]! @derivedFrom(field: "launch")
+}
+
+# ---------------------------------------------------------------------------------------
+# Trade: one per curve/pool swap the hook accounts. The UI's chart + trade history.
+# NOTE (handoff): a per-trade event is not yet in Events.sol (fees emit via FeeSplit,
+# anti-sniper via SnipeTaxToPOL). Trade rows are reconstructed in the mapping from the
+# swap accounting + FeeSplit in the same tx. See mappings.ts for the exact seam.
+# ---------------------------------------------------------------------------------------
+type Trade @entity(immutable: true) {
+  id: ID! # txHash-logIndex
+  launch: Launch!
+  isBuy: Boolean!
+  trader: Bytes!
+  quoteAmount: BigInt!
+  tokenAmount: BigInt!
+  priceQuotePerToken: BigDecimal!
+  feePaid: BigInt!
+  snipeTaxToPol: BigInt! # 0 outside the anti-sniper window
+  blockNumber: BigInt!
+  timestamp: BigInt!
+}
+
+# ---------------------------------------------------------------------------------------
+# Graduation: one per launch, from the Graduated event (the "graduated" badge reads this).
+# ---------------------------------------------------------------------------------------
+type Graduation @entity(immutable: true) {
+  id: ID! # poolId
+  launch: Launch!
+  quoteSeeded: BigInt!
+  tokensSeeded: BigInt!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+}
+
+# ---------------------------------------------------------------------------------------
+# FeeSplit: one per FeeSplit event, the transparent four-bucket record (spec 1.8).
+# ---------------------------------------------------------------------------------------
+type FeeSplit @entity(immutable: true) {
+  id: ID! # txHash-logIndex
+  launch: Launch!
+  fee: BigInt!
+  toTreasury: BigInt!
+  toCreator: BigInt!
+  toRewards: BigInt!
+  toSink: BigInt!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+}
+
+# ---------------------------------------------------------------------------------------
+# RewardClaim / CreatorClaim / TreasurySweep: pull-based claim records (spec 1.8 / 3.1).
+# ---------------------------------------------------------------------------------------
+type RewardClaim @entity(immutable: true) {
+  id: ID! # txHash-logIndex
+  launch: Launch!
+  participant: Bytes!
+  amount: BigInt!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+}
+
+type CreatorClaim @entity(immutable: true) {
+  id: ID! # txHash-logIndex
+  launch: Launch!
+  creator: Bytes!
+  amount: BigInt!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+}
+
+type TreasurySweep @entity(immutable: true) {
+  id: ID! # txHash-logIndex
+  launch: Launch!
+  treasury: Bytes!
+  amount: BigInt!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+}
+
+# ---------------------------------------------------------------------------------------
+# Activity: metered participation actions (spec 1.8 bucket 3, ActivityMetered event).
+# kind mirrors ILaunchHook.ActivityKind (0 launch, 1 trade, 2 lp, 3 refer).
+# ---------------------------------------------------------------------------------------
+type Activity @entity(immutable: true) {
+  id: ID! # txHash-logIndex
+  launch: Launch!
+  actor: Bytes!
+  kind: Int!
+  scoreDelta: BigInt!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+}
+
+# ---------------------------------------------------------------------------------------
+# Referral: first-touch referrer binding (ReferrerBound event), non-rebindable.
+# ---------------------------------------------------------------------------------------
+type Referral @entity(immutable: true) {
+  id: ID! # referred address
+  referred: Bytes!
+  referrer: Bytes!
+  blockNumber: BigInt!
+  timestamp: BigInt!
+}
+
+# ---------------------------------------------------------------------------------------
+# Participant: per-(launch,address) running participation score, so the UI can show a
+# user's standing without scanning every Activity row.
+# ---------------------------------------------------------------------------------------
+type Participant @entity {
+  id: ID! # poolId-address
+  launch: Launch!
+  address: Bytes!
+  totalScore: BigInt!
+  totalClaimed: BigInt!
+  lastActiveAt: BigInt!
+}
+
+# ---------------------------------------------------------------------------------------
+# Protocol: singleton aggregate (id = "protocol") for the whole-launchpad totals.
+# ---------------------------------------------------------------------------------------
+type Protocol @entity {
+  id: ID! # "protocol"
+  launchCount: Int!
+  graduatedCount: Int!
+  totalVolume: BigInt!
+  totalFees: BigInt!
+  totalPolSeeded: BigInt! # the compounding POL balance-sheet read (spec Rank 3)
+}

@@ -1,0 +1,83 @@
+# LaunchHook subgraph manifest.
+# Two data sources: the LaunchHook singleton (all per-launch events) and the TokenFactory
+# (LaunchInitialized at creation). Network is a placeholder for Robinhood Chain; the
+# subgraph is chain-agnostic, so `network` + the addresses/startBlocks are filled from the
+# testnet deploy. Testnet only.
+specVersion: 1.0.0
+description: LaunchHook launchpad indexer (curve, graduation, fee split, rewards).
+schema:
+  file: ./schema.graphql
+
+dataSources:
+  # ---- TokenFactory: launch creation ----
+  - kind: ethereum/contract
+    name: TokenFactory
+    # network placeholder: replace with the deploy target, e.g. "robinhood-chain-testnet"
+    network: robinhood-chain-testnet
+    source:
+      abi: TokenFactory
+      # address + startBlock filled from the testnet deploy
+      address: "0x0000000000000000000000000000000000000000"
+      startBlock: 0
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.9
+      language: wasm/assemblyscript
+      file: ./src/mappings.ts
+      entities:
+        - Launch
+        - Protocol
+      abis:
+        - name: TokenFactory
+          file: ./abis/TokenFactory.json
+        - name: LaunchHook
+          file: ./abis/LaunchHook.json
+      eventHandlers:
+        - event: LaunchInitialized(indexed bytes32,indexed address,indexed address,uint96,uint16)
+          handler: handleLaunchInitialized
+
+  # ---- LaunchHook singleton: all per-launch lifecycle events ----
+  - kind: ethereum/contract
+    name: LaunchHook
+    network: robinhood-chain-testnet
+    source:
+      abi: LaunchHook
+      address: "0x0000000000000000000000000000000000000000"
+      startBlock: 0
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.9
+      language: wasm/assemblyscript
+      file: ./src/mappings.ts
+      entities:
+        - Launch
+        - Trade
+        - Graduation
+        - FeeSplit
+        - RewardClaim
+        - CreatorClaim
+        - TreasurySweep
+        - Activity
+        - Referral
+        - Participant
+        - Protocol
+      abis:
+        - name: LaunchHook
+          file: ./abis/LaunchHook.json
+      eventHandlers:
+        - event: Graduated(indexed bytes32,uint256,uint256)
+          handler: handleGraduated
+        - event: FeeSplit(indexed bytes32,uint256,uint256,uint256,uint256,uint256)
+          handler: handleFeeSplit
+        - event: CreatorFeeClaimed(indexed bytes32,indexed address,uint256)
+          handler: handleCreatorFeeClaimed
+        - event: RewardsClaimed(indexed bytes32,indexed address,uint256)
+          handler: handleRewardsClaimed
+        - event: TreasurySwept(indexed bytes32,indexed address,uint256)
+          handler: handleTreasurySwept
+        - event: SnipeTaxToPOL(indexed bytes32,indexed address,uint256)
+          handler: handleSnipeTaxToPOL
+        - event: ActivityMetered(indexed bytes32,indexed address,uint8,uint256)
+          handler: handleActivityMetered
+        - event: ReferrerBound(indexed address,indexed address)
+          handler: handleReferrerBound

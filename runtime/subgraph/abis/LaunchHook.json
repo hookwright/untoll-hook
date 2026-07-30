@@ -1,0 +1,102 @@
+[
+  {
+    "type": "event",
+    "name": "Graduated",
+    "inputs": [
+      { "name": "poolId", "type": "bytes32", "indexed": true },
+      { "name": "quoteSeeded", "type": "uint256", "indexed": false },
+      { "name": "tokensSeeded", "type": "uint256", "indexed": false }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "FeeSplit",
+    "inputs": [
+      { "name": "poolId", "type": "bytes32", "indexed": true },
+      { "name": "fee", "type": "uint256", "indexed": false },
+      { "name": "toTreasury", "type": "uint256", "indexed": false },
+      { "name": "toCreator", "type": "uint256", "indexed": false },
+      { "name": "toRewards", "type": "uint256", "indexed": false },
+      { "name": "toSink", "type": "uint256", "indexed": false }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "CreatorFeeClaimed",
+    "inputs": [
+      { "name": "poolId", "type": "bytes32", "indexed": true },
+      { "name": "creator", "type": "address", "indexed": true },
+      { "name": "amount", "type": "uint256", "indexed": false }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "RewardsClaimed",
+    "inputs": [
+      { "name": "poolId", "type": "bytes32", "indexed": true },
+      { "name": "participant", "type": "address", "indexed": true },
+      { "name": "amount", "type": "uint256", "indexed": false }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "TreasurySwept",
+    "inputs": [
+      { "name": "poolId", "type": "bytes32", "indexed": true },
+      { "name": "treasury", "type": "address", "indexed": true },
+      { "name": "amount", "type": "uint256", "indexed": false }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "SnipeTaxToPOL",
+    "inputs": [
+      { "name": "poolId", "type": "bytes32", "indexed": true },
+      { "name": "buyer", "type": "address", "indexed": true },
+      { "name": "tax", "type": "uint256", "indexed": false }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "ActivityMetered",
+    "inputs": [
+      { "name": "poolId", "type": "bytes32", "indexed": true },
+      { "name": "actor", "type": "address", "indexed": true },
+      { "name": "kind", "type": "uint8", "indexed": false },
+      { "name": "scoreDelta", "type": "uint256", "indexed": false }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "ReferrerBound",
+    "inputs": [
+      { "name": "referred", "type": "address", "indexed": true },
+      { "name": "referrer", "type": "address", "indexed": true }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "function",
+    "name": "progressOf",
+    "stateMutability": "view",
+    "inputs": [{ "name": "poolId", "type": "bytes32" }],
+    "outputs": [
+      { "name": "quoteRaised", "type": "uint256" },
+      { "name": "graduationTarget", "type": "uint256" }
+    ]
+  },
+  {
+    "type": "function",
+    "name": "phaseOf",
+    "stateMutability": "view",
+    "inputs": [{ "name": "poolId", "type": "bytes32" }],
+    "outputs": [{ "name": "", "type": "uint8" }]
+  }
+]

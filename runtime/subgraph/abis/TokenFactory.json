@@ -1,0 +1,14 @@
+[
+  {
+    "type": "event",
+    "name": "LaunchInitialized",
+    "inputs": [
+      { "name": "poolId", "type": "bytes32", "indexed": true },
+      { "name": "token", "type": "address", "indexed": true },
+      { "name": "creator", "type": "address", "indexed": true },
+      { "name": "graduationTarget", "type": "uint96", "indexed": false },
+      { "name": "creatorAllocationBps", "type": "uint16", "indexed": false }
+    ],
+    "anonymous": false
+  }
+]

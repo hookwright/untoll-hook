@@ -1,0 +1,17 @@
+{
+  "name": "launchhook-subgraph",
+  "version": "0.1.0-testnet",
+  "private": true,
+  "description": "The Graph subgraph for LaunchHook. Testnet only.",
+  "scripts": {
+    "codegen": "graph codegen",
+    "build": "graph build",
+    "deploy": "graph deploy --node $GRAPH_NODE_URL --deploy-key $SUBGRAPH_DEPLOY_KEY launchhook",
+    "create-local": "graph create --node http://localhost:8020/ launchhook",
+    "deploy-local": "graph deploy --node http://localhost:8020/ --ipfs http://localhost:5001 launchhook"
+  },
+  "dependencies": {
+    "@graphprotocol/graph-cli": "^0.80.0",
+    "@graphprotocol/graph-ts": "^0.35.0"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "comment": "Per-network addresses + startBlocks, filled from the testnet deploy. Use with graph build --network <name>. Placeholder zeros until deployed. ",
+  "robinhood-chain-testnet": {
+    "TokenFactory": {
+      "address": "0x0000000000000000000000000000000000000000",
+      "startBlock": 0
+    },
+    "LaunchHook": {
+      "address": "0x0000000000000000000000000000000000000000",
+      "startBlock": 0
+    }
+  },
+  "base-sepolia": {
+    "TokenFactory": {
+      "address": "0x0000000000000000000000000000000000000000",
+      "startBlock": 0
+    },
+    "LaunchHook": {
+      "address": "0x0000000000000000000000000000000000000000",
+      "startBlock": 0
+    }
+  }
+}
