@@ -1,0 +1,36 @@
+.lh-trade__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--sp-4);
+}
+.lh-trade__name {
+  font-size: var(--fs-2xl);
+  font-weight: var(--fw-bold);
+  letter-spacing: -0.02em;
+}
+.lh-trade__symbol {
+  font-size: var(--fs-lg);
+  color: var(--c-text-faint);
+}
+.lh-trade__by {
+  color: var(--c-text-muted);
+  font-size: var(--fs-sm);
+  margin-top: var(--sp-1);
+}
+.lh-trade__left,
+.lh-trade__right {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+.lh-trade__gradstats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: var(--sp-4);
+}
+@media (max-width: 520px) {
+  .lh-trade__gradstats {
+    grid-template-columns: 1fr;
+  }
+}

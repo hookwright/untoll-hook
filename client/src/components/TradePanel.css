@@ -1,0 +1,69 @@
+.lh-tp__tabs {
+  display: flex;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-4);
+}
+.lh-tp__tab {
+  flex: 1;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface-2);
+  color: var(--c-text-muted);
+  font-weight: var(--fw-semibold);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition: all var(--transition);
+}
+.lh-tp__tab--buy.is-active {
+  background: var(--c-buy);
+  color: var(--c-accent-contrast);
+  border-color: var(--c-buy);
+}
+.lh-tp__tab--sell.is-active {
+  background: var(--c-sell);
+  color: #1a0508;
+  border-color: var(--c-sell);
+}
+.lh-tp__amount {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  background: var(--c-bg);
+  border: 1px solid var(--c-border-strong);
+  border-radius: var(--r-md);
+  padding: var(--sp-3) var(--sp-4);
+  margin-bottom: var(--sp-4);
+}
+.lh-tp__amount input {
+  flex: 1;
+  background: none;
+  border: none;
+  color: var(--c-text);
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semibold);
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+.lh-tp__unit {
+  color: var(--c-text-muted);
+  font-weight: var(--fw-semibold);
+  font-size: var(--fs-sm);
+}
+.lh-tp__row {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--fs-sm);
+  color: var(--c-text-muted);
+  margin-bottom: var(--sp-2);
+}
+.lh-tp__feenote {
+  font-size: var(--fs-xs);
+  color: var(--c-text-faint);
+  margin-bottom: var(--sp-4);
+  line-height: 1.5;
+}
+.lh-tp .lh-btn {
+  margin-bottom: var(--sp-3);
+}

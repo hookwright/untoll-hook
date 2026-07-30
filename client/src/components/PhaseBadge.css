@@ -1,0 +1,89 @@
+.lh-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
+  border-radius: var(--r-full);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+}
+.lh-phase__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-full);
+}
+.lh-phase__blurb {
+  font-weight: var(--fw-normal);
+  color: var(--c-text-muted);
+  margin-left: var(--sp-2);
+}
+.lh-phase--bonding {
+  background: var(--c-bonding-dim);
+  color: var(--c-bonding);
+  border-color: var(--c-bonding);
+}
+.lh-phase--bonding .lh-phase__dot {
+  background: var(--c-bonding);
+  animation: lh-pulse 1.6s ease-in-out infinite;
+}
+.lh-phase--graduating {
+  background: var(--c-graduating-dim);
+  color: var(--c-graduating);
+  border-color: var(--c-graduating);
+}
+.lh-phase--graduating .lh-phase__dot {
+  background: var(--c-graduating);
+  animation: lh-pulse 0.9s ease-in-out infinite;
+}
+.lh-phase--graduated {
+  background: var(--c-graduated-dim);
+  color: var(--c-graduated);
+  border-color: var(--c-graduated);
+}
+.lh-phase--graduated .lh-phase__dot {
+  background: var(--c-graduated);
+}
+
+@keyframes lh-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* --- phase strip --- */
+.lh-phasestrip {
+  display: flex;
+  gap: var(--sp-2);
+  margin: var(--sp-4) 0;
+}
+.lh-phasestrip__step {
+  flex: 1;
+  text-align: center;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-md);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  background: var(--c-surface-2);
+  color: var(--c-text-faint);
+  border: 1px solid var(--c-border);
+  position: relative;
+}
+.lh-phasestrip__step--done {
+  color: var(--c-text-muted);
+  border-color: var(--c-border-strong);
+}
+.lh-phasestrip__step--current {
+  color: var(--c-text);
+  border-color: var(--c-accent);
+  background: var(--c-accent-dim);
+  font-weight: var(--fw-semibold);
+}
+.lh-phasestrip__step--upcoming {
+  opacity: 0.6;
+}

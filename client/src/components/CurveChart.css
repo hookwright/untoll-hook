@@ -1,0 +1,48 @@
+.lh-chart {
+  width: 100%;
+}
+.lh-chart__axis {
+  stroke: var(--c-border);
+  stroke-width: 1;
+}
+.lh-chart__area {
+  fill: var(--c-accent-dim);
+}
+.lh-chart__curve {
+  fill: none;
+  stroke: var(--c-accent);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.lh-chart__grad {
+  stroke: var(--c-graduated);
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+  opacity: 0.7;
+}
+.lh-chart__gradlabel {
+  fill: var(--c-graduated);
+  font-size: 10px;
+  font-family: var(--font-mono);
+}
+.lh-chart__buy {
+  fill: var(--c-buy);
+}
+.lh-chart__sell {
+  fill: var(--c-sell);
+}
+.lh-chart__marker {
+  fill: var(--c-text);
+  stroke: var(--c-accent);
+  stroke-width: 2;
+}
+.lh-chart__tick {
+  fill: var(--c-text-faint);
+  font-size: 10px;
+  font-family: var(--font-mono);
+}
+.lh-chart__note {
+  font-size: var(--fs-xs);
+  color: var(--c-text-faint);
+  margin-top: var(--sp-2);
+}

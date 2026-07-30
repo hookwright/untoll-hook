@@ -1,0 +1,30 @@
+.lh-launch__advtoggle {
+  background: none;
+  border: none;
+  color: var(--c-accent);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  padding: 0 0 var(--sp-4);
+}
+.lh-launch__advanced {
+  border-top: 1px solid var(--c-border);
+  padding-top: var(--sp-4);
+  margin-bottom: var(--sp-4);
+}
+.lh-launch__fee {
+  padding: var(--sp-4);
+  background: var(--c-surface-2);
+  border-radius: var(--r-md);
+  margin-bottom: var(--sp-4);
+}
+.lh-launch__side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+.lh-launch__sidenote {
+  margin-top: var(--sp-4);
+  font-size: var(--fs-sm);
+  color: var(--c-text-muted);
+  line-height: 1.6;
+}

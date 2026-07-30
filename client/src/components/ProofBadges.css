@@ -1,0 +1,50 @@
+.lh-proofs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--sp-3);
+}
+@media (max-width: 520px) {
+  .lh-proofs {
+    grid-template-columns: 1fr;
+  }
+}
+.lh-proof {
+  display: flex;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface-2);
+}
+.lh-proof--on {
+  border-color: var(--c-graduated);
+  background: var(--c-graduated-dim);
+}
+.lh-proof__check {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-full);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-bold);
+}
+.lh-proof--on .lh-proof__check {
+  background: var(--c-graduated);
+  color: var(--c-accent-contrast);
+}
+.lh-proof--pending .lh-proof__check {
+  background: var(--c-surface-3);
+  color: var(--c-text-faint);
+}
+.lh-proof__label {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+}
+.lh-proof__desc {
+  font-size: var(--fs-xs);
+  color: var(--c-text-muted);
+  margin-top: 2px;
+  line-height: 1.4;
+}

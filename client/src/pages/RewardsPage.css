@@ -1,0 +1,29 @@
+.lh-rewards__head {
+  margin-bottom: var(--sp-5);
+}
+.lh-rewards__title {
+  font-size: var(--fs-2xl);
+  font-weight: var(--fw-bold);
+  letter-spacing: -0.02em;
+}
+.lh-rewards__sub {
+  color: var(--c-text-muted);
+  margin-top: var(--sp-2);
+  max-width: 640px;
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+}
+.lh-rewards__grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--sp-4);
+  margin: var(--sp-4) 0;
+}
+@media (max-width: 720px) {
+  .lh-rewards__grid {
+    grid-template-columns: 1fr;
+  }
+}
+.lh-rewards .lh-stat {
+  margin-bottom: var(--sp-4);
+}

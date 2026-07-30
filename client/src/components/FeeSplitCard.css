@@ -1,0 +1,65 @@
+.lh-fsc__total {
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+  color: var(--c-accent);
+  margin-bottom: var(--sp-4);
+}
+.lh-fsc__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+.lh-fsc__rowhead {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
+}
+.lh-fsc__label {
+  font-weight: var(--fw-medium);
+}
+.lh-fsc__amt {
+  margin-left: auto;
+  color: var(--c-text-muted);
+}
+.lh-fsc__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--r-full);
+}
+.lh-fsc__dot--treasury,
+.lh-fsc__barfill--treasury {
+  background: var(--c-text-faint);
+}
+.lh-fsc__dot--creator,
+.lh-fsc__barfill--creator {
+  background: var(--c-bonding);
+}
+.lh-fsc__dot--rewards,
+.lh-fsc__barfill--rewards {
+  background: var(--c-accent);
+}
+.lh-fsc__dot--sink,
+.lh-fsc__barfill--sink {
+  background: var(--c-graduating);
+}
+.lh-fsc__bar {
+  height: 6px;
+  border-radius: var(--r-full);
+  background: var(--c-surface-3);
+  overflow: hidden;
+  margin: var(--sp-2) 0;
+}
+.lh-fsc__barfill {
+  height: 100%;
+  border-radius: var(--r-full);
+  transition: width 400ms ease;
+}
+.lh-fsc__desc {
+  font-size: var(--fs-xs);
+  color: var(--c-text-faint);
+  line-height: 1.4;
+}

@@ -1,0 +1,106 @@
+.lh-app {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.lh-testnet-banner {
+  background: var(--c-graduating-dim);
+  color: var(--c-graduating);
+  border-bottom: 1px solid var(--c-graduating);
+  text-align: center;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  padding: var(--sp-2) var(--sp-4);
+}
+
+.lh-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: rgba(11, 14, 20, 0.85);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--c-border);
+}
+.lh-header__inner {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  height: 64px;
+}
+.lh-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  color: var(--c-text);
+  font-weight: var(--fw-bold);
+  letter-spacing: -0.01em;
+}
+.lh-brand:hover {
+  text-decoration: none;
+}
+.lh-brand__mark {
+  color: var(--c-accent);
+  font-size: 1.25rem;
+}
+.lh-brand__name {
+  font-size: var(--fs-lg);
+}
+.lh-brand__tag {
+  font-size: var(--fs-xs);
+  color: var(--c-text-faint);
+  border: 1px solid var(--c-border-strong);
+  padding: 1px 6px;
+  border-radius: var(--r-full);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.lh-nav {
+  display: flex;
+  gap: var(--sp-2);
+  margin-left: auto;
+  margin-right: var(--sp-4);
+}
+.lh-nav__link {
+  color: var(--c-text-muted);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-md);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+}
+.lh-nav__link:hover {
+  color: var(--c-text);
+  text-decoration: none;
+  background: var(--c-surface-2);
+}
+.lh-nav__link.active {
+  color: var(--c-accent);
+  background: var(--c-accent-dim);
+}
+
+.lh-main {
+  flex: 1;
+  padding: var(--sp-6) var(--sp-5);
+  width: 100%;
+}
+
+.lh-footer {
+  padding: var(--sp-6) var(--sp-5);
+  border-top: 1px solid var(--c-border);
+  margin-top: var(--sp-8);
+}
+.lh-footer p {
+  color: var(--c-text-faint);
+  font-size: var(--fs-xs);
+  max-width: 720px;
+  line-height: 1.6;
+}
+
+@media (max-width: 640px) {
+  .lh-nav {
+    margin-right: var(--sp-2);
+  }
+  .lh-nav__link {
+    padding: var(--sp-2);
+  }
+}

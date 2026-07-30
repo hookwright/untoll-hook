@@ -1,0 +1,44 @@
+.lh-gradbar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.lh-gradbar__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.lh-gradbar__title {
+  font-size: var(--fs-sm);
+  color: var(--c-text-muted);
+}
+.lh-gradbar__pct {
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-bold);
+  color: var(--c-accent);
+}
+.lh-gradbar__track {
+  height: 12px;
+  border-radius: var(--r-full);
+  background: var(--c-surface-3);
+  overflow: hidden;
+}
+.lh-gradbar__fill {
+  height: 100%;
+  border-radius: var(--r-full);
+  background: linear-gradient(90deg, var(--c-bonding), var(--c-accent));
+  transition: width 400ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+.lh-gradbar__fill--near {
+  background: linear-gradient(90deg, var(--c-accent-strong), var(--c-graduated));
+  box-shadow: 0 0 12px rgba(47, 224, 176, 0.5);
+}
+.lh-gradbar__nums {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--fs-xs);
+  color: var(--c-text-muted);
+}
+.lh-gradbar__target {
+  color: var(--c-text-faint);
+}

@@ -1,0 +1,162 @@
+/* Primitives styling. All values pull from tokens.css. */
+
+.lh-card {
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-lg);
+  padding: var(--sp-5);
+  box-shadow: var(--shadow-1);
+}
+.lh-card--glow {
+  box-shadow: var(--shadow-glow);
+  border-color: transparent;
+}
+.lh-card__head {
+  margin-bottom: var(--sp-4);
+}
+.lh-card__title {
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.01em;
+}
+.lh-card__subtitle {
+  margin-top: var(--sp-1);
+  color: var(--c-text-muted);
+  font-size: var(--fs-sm);
+}
+
+/* --- buttons --- */
+.lh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-5);
+  border-radius: var(--r-md);
+  border: 1px solid transparent;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  cursor: pointer;
+  transition: transform var(--transition), background var(--transition),
+    border-color var(--transition), opacity var(--transition);
+}
+.lh-btn:active {
+  transform: translateY(1px);
+}
+.lh-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.lh-btn--full {
+  width: 100%;
+}
+.lh-btn--primary {
+  background: var(--c-accent);
+  color: var(--c-accent-contrast);
+}
+.lh-btn--primary:hover:not(:disabled) {
+  background: var(--c-accent-strong);
+}
+.lh-btn--secondary {
+  background: var(--c-surface-3);
+  color: var(--c-text);
+  border-color: var(--c-border-strong);
+}
+.lh-btn--secondary:hover:not(:disabled) {
+  background: var(--c-surface-2);
+}
+.lh-btn--buy {
+  background: var(--c-buy);
+  color: var(--c-accent-contrast);
+}
+.lh-btn--sell {
+  background: var(--c-sell);
+  color: #1a0508;
+}
+.lh-btn--ghost {
+  background: transparent;
+  color: var(--c-text-muted);
+}
+.lh-btn--ghost:hover:not(:disabled) {
+  color: var(--c-text);
+}
+
+/* --- stat --- */
+.lh-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.lh-stat__label {
+  font-size: var(--fs-xs);
+  color: var(--c-text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.lh-stat__value {
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+}
+.lh-stat__value--accent {
+  color: var(--c-accent);
+}
+.lh-stat__hint {
+  font-size: var(--fs-xs);
+  color: var(--c-text-muted);
+}
+
+/* --- field --- */
+.lh-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-4);
+}
+.lh-field__label {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--c-text);
+}
+.lh-field__hint {
+  font-size: var(--fs-xs);
+  color: var(--c-text-muted);
+}
+.lh-field input,
+.lh-field select {
+  background: var(--c-bg);
+  border: 1px solid var(--c-border-strong);
+  border-radius: var(--r-md);
+  color: var(--c-text);
+  padding: var(--sp-3) var(--sp-4);
+  font-size: var(--fs-base);
+  font-family: inherit;
+  transition: border-color var(--transition);
+}
+.lh-field input:focus,
+.lh-field select:focus {
+  outline: none;
+  border-color: var(--c-accent);
+}
+
+/* --- notice --- */
+.lh-notice {
+  border-radius: var(--r-md);
+  padding: var(--sp-3) var(--sp-4);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  border: 1px solid var(--c-border);
+}
+.lh-notice--info {
+  background: var(--c-surface-2);
+  color: var(--c-text-muted);
+}
+.lh-notice--warn {
+  background: var(--c-bonding-dim);
+  border-color: var(--c-bonding);
+  color: var(--c-bonding);
+}
+.lh-notice--testnet {
+  background: var(--c-graduating-dim);
+  border-color: var(--c-graduating);
+  color: var(--c-graduating);
+}
