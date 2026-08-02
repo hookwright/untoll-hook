@@ -7,7 +7,7 @@ import type { Address } from "viem";
  * broadcast and source-verified on Blockscout. Every one can be overridden by a Vite env var
  * so a local fork or a later redeploy needs no code change.
  *
- * ABIs are derived from the Solidity declarations in contracts/src at c092287, not
+ * ABIs are derived from the Solidity declarations in contracts/src at dcd7001, not
  * from a compiled artifact. Consequence worth knowing before you rely on this file: custom
  * error selectors and the surface LaunchHook inherits from BaseCustomCurve are not in here.
  * Add the compiled ABI when you need to decode a revert reason.
