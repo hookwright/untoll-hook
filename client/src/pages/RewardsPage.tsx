@@ -6,6 +6,7 @@ import { fmtQuote } from "@/lib/format";
 import {
   useClaimableRewards,
   useClaimableCreatorFee,
+  useCurrentEpoch,
   useClaims,
 } from "@/hooks/useRewards";
 import "./RewardsPage.css";
@@ -24,7 +25,12 @@ export function RewardsPage() {
   const [poolId, setPoolId] = useState<string>("");
   const pid = (poolId && poolId.startsWith("0x") ? (poolId as Hex) : undefined);
 
-  const { data: rewards } = useClaimableRewards(pid);
+  // Participation rewards accrue into epochs, so the claimable read and the claim are both
+  // scoped to one. This page shows the epoch the pool is accruing into now; past epochs stay
+  // claimable and a range claim exists for them (useClaims().claimRewardsRange).
+  const { data: epoch } = useCurrentEpoch(pid);
+  const currentEpoch = epoch as bigint | undefined;
+  const { data: rewards } = useClaimableRewards(pid, currentEpoch);
   const { data: creatorFee } = useClaimableCreatorFee(pid);
   const { claimRewards, claimCreatorFee, isPending } = useClaims();
   const [msg, setMsg] = useState<string | null>(null);
@@ -75,13 +81,24 @@ export function RewardsPage() {
             label="Claimable now"
             value={`${fmtQuote(rewards as bigint | undefined)} ETH`}
             accent
-            hint="Accrued from your metered on-chain participation."
+            hint={
+              currentEpoch === undefined
+                ? "Accrued from your metered on-chain participation."
+                : `Accrued from your metered on-chain participation in epoch ${currentEpoch}.`
+            }
           />
           <Button
             variant="primary"
             full
-            disabled={!isConnected || !pid || isPending || !rewards || (rewards as bigint) === 0n}
-            onClick={() => doClaim(claimRewards)}
+            disabled={
+              !isConnected ||
+              !pid ||
+              isPending ||
+              currentEpoch === undefined ||
+              !rewards ||
+              (rewards as bigint) === 0n
+            }
+            onClick={() => doClaim((p) => claimRewards(p, currentEpoch as bigint))}
           >
             Claim rewards
           </Button>

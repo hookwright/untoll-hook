@@ -1,6 +1,6 @@
 import { useWriteContract, useReadContract, useAccount } from "wagmi";
 import { addresses, tokenFactoryAbi } from "@/config/contracts";
-import { parseEther, type Address } from "viem";
+import { parseEther, zeroAddress, type Address } from "viem";
 
 /*
  * Launch (create) hook. One-click create: name/symbol/curve params -> TokenFactory.launch.
@@ -21,6 +21,12 @@ export interface LaunchForm {
   bucketBps: [number, number, number, number]; // ops/creator/participation/buyback, sum 10000
 }
 
+/*
+ * The quote side of the pair. v4 represents native ETH as the zero address, and the factory
+ * sorts the currencies itself, so the form does not have to know which side it lands on.
+ */
+export const NATIVE_QUOTE = zeroAddress;
+
 export function useCreationFee() {
   return useReadContract({
     address: addresses.tokenFactory,
@@ -34,7 +40,11 @@ export function useLaunchToken() {
   const { address } = useAccount();
   const { writeContractAsync, isPending, data: txHash } = useWriteContract();
 
-  const launch = async (form: LaunchForm, creationFeeWei: bigint) => {
+  const launch = async (
+    form: LaunchForm,
+    creationFeeWei: bigint,
+    quoteCurrency: Address = NATIVE_QUOTE,
+  ) => {
     if (!address) throw new Error("Connect a wallet first.");
     const params = {
       creator: address as Address,
@@ -52,7 +62,7 @@ export function useLaunchToken() {
       address: addresses.tokenFactory,
       abi: tokenFactoryAbi,
       functionName: "launch",
-      args: [form.name, form.symbol, params],
+      args: [quoteCurrency, form.name, form.symbol, params],
       value: creationFeeWei,
     });
   };

@@ -10,14 +10,27 @@ import type { Address, Hex } from "viem";
  * their own accrued balance; no admin pushes or holds it (non-custodial).
  */
 
-export function useClaimableRewards(poolId: Hex | undefined) {
+// The epoch the pool is accruing into now. Rewards accrue per epoch, so every claimable read
+// and every claim is scoped to one; there is no "all of it" call.
+export function useCurrentEpoch(poolId: Hex | undefined) {
+  return useReadContract({
+    address: addresses.launchHook,
+    abi: launchHookAbi,
+    functionName: "currentEpoch",
+    args: poolId ? [poolId] : undefined,
+    query: { enabled: Boolean(poolId), refetchInterval: 12_000 },
+  });
+}
+
+export function useClaimableRewards(poolId: Hex | undefined, epochIndex: bigint | undefined) {
   const { address } = useAccount();
+  const ready = Boolean(poolId && address && epochIndex !== undefined);
   return useReadContract({
     address: addresses.launchHook,
     abi: launchHookAbi,
     functionName: "claimableRewards",
-    args: poolId && address ? [poolId, address as Address] : undefined,
-    query: { enabled: Boolean(poolId && address), refetchInterval: 12_000 },
+    args: ready ? [poolId as Hex, address as Address, epochIndex as bigint] : undefined,
+    query: { enabled: ready, refetchInterval: 12_000 },
   });
 }
 
@@ -35,12 +48,21 @@ export function useClaimableCreatorFee(poolId: Hex | undefined) {
 export function useClaims() {
   const { writeContractAsync, isPending } = useWriteContract();
 
-  const claimRewards = (poolId: Hex) =>
+  const claimRewards = (poolId: Hex, epochIndex: bigint) =>
     writeContractAsync({
       address: addresses.launchHook,
       abi: launchHookAbi,
       functionName: "claimRewards",
-      args: [poolId],
+      args: [poolId, epochIndex],
+    });
+
+  // The caller bounds the range, so this is never an unbounded loop on chain.
+  const claimRewardsRange = (poolId: Hex, fromEpoch: bigint, toEpoch: bigint) =>
+    writeContractAsync({
+      address: addresses.launchHook,
+      abi: launchHookAbi,
+      functionName: "claimRewardsRange",
+      args: [poolId, fromEpoch, toEpoch],
     });
 
   const claimCreatorFee = (poolId: Hex) =>
@@ -51,5 +73,5 @@ export function useClaims() {
       args: [poolId],
     });
 
-  return { claimRewards, claimCreatorFee, isPending };
+  return { claimRewards, claimRewardsRange, claimCreatorFee, isPending };
 }
