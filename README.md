@@ -1,8 +1,20 @@
 # UNTOLL hook
 
-A Uniswap v4 hook launchpad where **the bonding curve IS the pool**: zero-LP fair-launch price
-discovery on-curve, then **graduate in place** into a normal AMM on the same `PoolId` with no
-migration event. The hook stays attached as a value-recycling fee-splitter.
+**The enforcement layer for agent authority.** A human signs a scope: which contracts, which
+selectors, how much per transaction, where the output may land, and until when. The hook enforces
+that scope **on chain at settlement**, in the one place a jailbroken model cannot reach.
+
+The distinction that matters, and it is the whole reason this exists: an allowlist knows which
+contract was called. It does not know where the output went. Every off-chain policy engine and
+in-wallet cap fails at the moment the key leaks, which is the moment you needed it. Enforcement at
+settlement holds after the key has already leaked.
+
+**The launchpad is the first caller, not the product.** It happens to exercise the same primitive
+end to end, which is why it was built first: a Uniswap v4 hook where **the bonding curve IS the
+pool**, zero-LP fair-launch price discovery on-curve, then **graduate in place** into a normal AMM
+on the same `PoolId` with no migration event. The hook stays attached as a value-recycling
+fee-splitter. Eleven of its fourteen jobs are general agent-economy infrastructure that the
+launchpad merely happens to be the first thing to call.
 
 > **Status: testnet-bound.** The contracts compile and the test suite is green
 > (130 tests across 18 suites on a cleared cache). A formal security review precedes mainnet, and two settlement seams are
