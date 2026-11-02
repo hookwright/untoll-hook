@@ -22,6 +22,7 @@ import {FeeRouter} from "./fees/FeeRouter.sol";
 import {BondingCurve} from "./curve/BondingCurve.sol";
 import {LaunchMath} from "./curve/LaunchMath.sol";
 import {LaunchAdmin} from "./admin/LaunchAdmin.sol";
+import {GraduationLib} from "./curve/GraduationLib.sol";
 import {ILaunchHook} from "./interfaces/ILaunchHook.sol";
 import {Launch} from "./types/Launch.sol";
 import {IHookToken} from "./interfaces/IHookToken.sol";
@@ -746,7 +747,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             // land before _graduate runs.
             quoteCur.take(poolManager, address(this), consumedQuote, true);
             // The hook OWES `tokensOut` of the launch token to the pool, which pays the buyer.
-            _settleTokenSide(tokenCur, L.token, tokensOut);
+            GraduationLib.settleTokenSide(poolManager, tokenCur, L.token, tokensOut);
 
             if (reached) {
                 _graduate(poolId, key, L); // atomic flip inside this same swap callback
@@ -870,117 +871,14 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         // POL is funded from the escrowed quote PLUS the anti-sniper punitive tax (spec 1.6: the
         // tax deepens POL, not the team) PLUS the remaining unsold curve inventory as the token side.
         uint256 quoteForPOL = uint256(L.quoteRaised) + _polAccrued(poolId);
-        uint256 remainingInventory = _remainingCurveInventory(L);
-
-        // (b) seed POL into the same PoolId at the final curve marginal price. The _insideFlip flag
-        //     whitelists this one liquidity add through the otherwise-locked beforeAddLiquidity.
-        _setInsideFlip(true);
-        _seedPOL(poolId, key, L, quoteForPOL, remainingInventory);
-        _setInsideFlip(false);
-
-        // (c) renounce mint permanently (AFTER POL is seeded, spec 1.5c / L1).
-        LaunchToken(L.token).renounceMint();
-
-        // (d) the splitter is armed implicitly: with phase == Graduated, afterSwap routes every
-        //     future swap's fee into the accrue-only four-bucket split (no separate arm flag needed).
-
-        // (e) finalize.
-        L.phase = Phase.Graduated;
-
-        // (f) emit for the graduated badge / subgraph (spec 1.9).
-        emit LaunchHookEvents.Graduated(poolId, quoteForPOL, remainingInventory);
+        // (b) through (f), round 6b (EIP-170): the remaining-inventory read, the insideFlip-guarded
+        // POL seed and settlement, renounceMint, phase = Graduated and the Graduated event run in the
+        // linked GraduationLib by DELEGATECALL, same order, same storage, same emitter.
+        GraduationLib.graduate(poolManager, poolId, key, L, quoteForPOL);
     }
 
-    /// @notice Seed the protocol-owned full-range liquidity position into the SAME PoolId, at the
-    ///         curve terminal price so AMM opening price == curve terminal price (H2 / invariant 5).
-    /// @dev REVIEW-CRITICAL: this is the POL seed, the deepest audit focus alongside the flip.
-    ///      authored against the v4 IPoolManager.modifyLiquidity signature verified via
-    ///      deepwiki (Uniswap/v4-core, 2026-07-09):
-    ///        modifyLiquidity(PoolKey, ModifyLiquidityParams{tickLower,tickUpper,liquidityDelta,salt},
-    ///                        bytes hookData) returns (BalanceDelta callerDelta, BalanceDelta feesAccrued)
-    ///      This runs INSIDE the swap's existing unlock callback (the PoolManager is already unlocked
-    ///      for this tx; verified: a hook adding liquidity from within a hook callback does NOT call
-    ///      unlock again). Ordering: set the pool price to the terminal marginal price, add full-range
-    ///      liquidity, then settle the owed currency deltas (settle the quote + tokens the position
-    ///      consumes) so the unlock callback nets to zero (v4 reverts otherwise).
-    ///
-    ///      NON-CUSTODY: the position is owned by THIS contract; the ModifyLiquidityParams.salt binds
-    ///      it to the hook, and there is NO function anywhere that removes it (inv.6/24). The seeded
-    ///      quote + tokens leave the hook's escrow and become pool liquidity, never withdrawable.
-    ///
-    ///      SEAM (the two lines that cannot be pinned without a real v4 checkout + math lib):
-    ///        (1) the exact `liquidityDelta` = LiquidityAmounts.getLiquidityForAmounts(...) from the
-    ///            terminal sqrtPrice, the full-range bounds, and (quoteForPOL, tokensForPOL);
-    ///        (2) the precise settle/take currency-delta sequence for the position's two sides.
-    ///      Both are marked inline. The rest (price set, modifyLiquidity call, full-range ticks,
-    ///      hook-owned salt) is authored, not a bare revert.
-    function _seedPOL(PoolId poolId, PoolKey calldata key, Launch storage L, uint256 quoteForPOL, uint256 tokensForPOL)
-        internal
-    {
-        // H2 / inv.5: the pool is ALREADY sitting at the curve terminal marginal price, because
-        // registerLaunch hands that price to the factory and the factory initializes the pool with
-        // it, and nothing during bonding moves slot0 (every bonding swap is consumed in full, so v4
-        // sees amountToSwap == 0 and Pool.swap early-returns before touching slot0). So the flip does
-        // not have to move the price, and invariant 5 holds by construction rather than by a
-        // price-nudging swap inside the flip. The value is recomputed here from the curve (never read
-        // from a stored field) so it stays a real check, not a self-confirming one.
-        uint160 terminalSqrtPriceX96 = _curveTerminalSqrtPriceX96(L, key);
-        // The token side is NOT pre-minted: _settlePOLDeltas mints exactly the amount the position
-        // actually consumes (claims-first), so a full-range add that is capped by the min-of-both-
-        // sides rule can never leave freshly minted, unbacked tokens stranded in the hook.
-
-        // Full-range position bounds (min/max usable ticks for the pool's tickSpacing).
-        int24 tickLower = TickMath.minUsableTick(key.tickSpacing);
-        int24 tickUpper = TickMath.maxUsableTick(key.tickSpacing);
-
-        // Map (quoteForPOL, tokensForPOL) onto the pool's SORTED (currency0, currency1) order. The
-        // launch token is one of the two pool currencies; the quote is the other. This orientation is
-        // the same one _isBuy uses, kept consistent so the POL seed and the swap agree on which side
-        // is the token.
-        bool tokenIsCurrency0 = (Currency.unwrap(key.currency0) == L.token);
-        (uint256 amount0, uint256 amount1) =
-            tokenIsCurrency0 ? (tokensForPOL, quoteForPOL) : (quoteForPOL, tokensForPOL);
-
-        // GRADUATION SEAM (POL seed at the terminal price): the liquidity for a full-range position
-        // that holds (amount0, amount1) at the curve terminal price. Authored against v4 periphery
-        // LiquidityAmounts (2026-07-17, hold lifted: SIGMA=1e36 curve + real terminal price landed).
-        int256 liquidityDelta = _polLiquidityDelta(terminalSqrtPriceX96, tickLower, tickUpper, amount0, amount1);
-
-        // RESIDUAL FAIL-SAFE, and it should no longer fire on a normal launch. The POL curve reserve
-        // (POL_RESERVE_BPS, operator-signed 2026-07-18) is what fixed the real problem: `_deriveCurve`
-        // now solves over the SELLABLE supply, so the graduation cursor lands strictly below
-        // `curveSupply` and `tokensForPOL` is the reserve, not zero. A normal graduation therefore
-        // seeds real, nonzero, two-sided POL (asserted in
-        // test_graduation_seedsRealTwoSidedPOL).
-        //
-        // The guard stays for the degenerate corners that can still round the liquidity to zero (a
-        // dust-sized curveSupply, or a target so small the escrowed quote rounds away). v4 reverts
-        // CannotUpdateEmptyPosition on a zero-liquidity modifyLiquidity, which would make the crossing
-        // buy revert forever and leave the launch PERMANENTLY STUCK at the target with quote escrowed
-        // and no way out. That is the worst available failure, so the flip skips the empty add and
-        // completes: the phase machine finishes, mint is renounced, and the escrow stays
-        // non-custodial (no path moves it to any admin).
-        if (liquidityDelta == 0) {
-            emit LaunchHookEvents.Graduated(poolId, 0, 0);
-            return;
-        }
-
-        ModifyLiquidityParams memory mp = ModifyLiquidityParams({
-            tickLower: tickLower,
-            tickUpper: tickUpper,
-            liquidityDelta: liquidityDelta,
-            salt: bytes32(uint256(uint160(address(this)))) // hook-owned position, deterministic salt
-        });
-
-        // Add the POL into the SAME PoolId (graduate in place). We are inside the swap's unlock
-        // callback, so this does NOT re-enter unlock.
-        (BalanceDelta callerDelta,) = poolManager.modifyLiquidity(key, mp, "");
-
-        // GRADUATION SEAM (graduate-in-place settlement): settle the currency deltas the position owes
-        // so the unlock callback nets to zero (v4 reverts otherwise). Authored below against
-        // CurrencySettler; see _settlePOLDeltas for the burn-vs-transfer reasoning per side.
-        _settlePOLDeltas(key, L, callerDelta);
-    }
+    // _seedPOL moved to GraduationLib (round 6b, EIP-170). Its full REVIEW-CRITICAL notes are in
+    // this file at d5b0a87; the bodies moved verbatim.
 
     // ========================================================================================
     // afterSwap: bonding counters, OR the always-on post-graduation splitter (spec 1.4/1.8).
@@ -1634,15 +1532,6 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         return (uint256(curveSupply) * (BPS_DENOMINATOR - POL_RESERVE_BPS)) / BPS_DENOMINATOR;
     }
 
-    /// @dev Remaining curve inventory to pair as POL at graduation (curveSupply - tokensSold, minus
-    ///      any disclosed pre-mint already counted). Provisional shape.
-    function _remainingCurveInventory(Launch storage L) internal view returns (uint256) {
-        // ITEM 3: read the STORED curveSupply. The previous draft inferred it from targetCursor,
-        // which is a different quantity (the cursor at which the raise hits the target) and drifts
-        // from the real supply under rounding.
-        return uint256(L.curveSupply) > L.tokensSold ? uint256(L.curveSupply) - L.tokensSold : 0;
-    }
-
     // --- POL-seed math + settlement (SEAMs: need the v4 checkout + periphery math lib) ---
 
     /// @dev The curve terminal sqrtPriceX96 (H2 / invariant 5): the price the AMM must open at so it
@@ -1675,99 +1564,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         );
     }
 
-    /// @notice GRADUATION SEAM (POL seed at the terminal price / invariant 5). The full-range
-    ///         liquidity a hook-owned position must carry to hold (amount0, amount1) when the pool
-    ///         sits at the curve terminal price.
-    /// @dev REVIEW-CRITICAL. Authored 2026-07-17 (the hold lifted once the curve landed a real
-    ///      nonzero slope + terminal price). Uses v4 periphery LiquidityAmounts.getLiquidityForAmounts
-    ///      over the full-range sqrt bounds; positive delta == add. getLiquidityForAmounts takes the
-    ///      MIN of the two single-sided liquidities, so the position never claims more of either
-    ///      currency than the hook actually seeds (a POL seed can only UNDER-commit, never mint value
-    ///      it does not hold; conservation-safe). The (amount0, amount1) are already mapped to the
-    ///      pool's sorted currency order by the caller (_seedPOL).
-    /// @dev AUDIT REVIEW POINT: at the exact terminal price the pool opens at, a full-range position
-    ///      needs both sides in the curve-implied ratio; any rounding leaves a sub-unit of one side
-    ///      unused in the hook, which is escrow, not a leak (it stays non-custodial, consumed by no
-    ///      admin path). The audit should confirm the ratio (amount0/amount1) matches the terminal
-    ///      price so neither side is materially stranded.
-    function _polLiquidityDelta(
-        uint160 sqrtPriceX96,
-        int24 tickLower,
-        int24 tickUpper,
-        uint256 amount0,
-        uint256 amount1
-    ) internal view returns (int256) {
-        // Delegates to the DEPLOYED POLMath library (keeps the LiquidityAmounts/FullMath bytecode out
-        // of this hook so it stays under EIP-170; see POLMath).
-        uint128 liquidity = POLMath.polLiquidity(sqrtPriceX96, tickLower, tickUpper, amount0, amount1);
-        return int256(uint256(liquidity)); // positive liquidityDelta == add liquidity to the pool
-    }
-
-    /// @notice GRADUATION SEAM (graduate-in-place settlement / invariant 3, L1). Settle the currency
-    ///         deltas the POL add owes so the swap's unlock callback nets to zero; v4 reverts the whole
-    ///         crossing swap otherwise, which preserves flip atomicity by construction.
-    /// @dev REVIEW-CRITICAL. Authored 2026-07-17. Adding liquidity produces NEGATIVE deltas (the
-    ///      hook owes the pool both sides). Each owed side is settled from what the hook already holds:
-    ///        - the TOKEN side was minted to the hook in _seedPOL, so it settles as a REAL transfer
-    ///          into the PoolManager (burn == false);
-    ///        - the QUOTE side is the escrow the hook accrued over the bonding phase, held as v4
-    ///          ERC-6909 claim balances, so it settles by BURNING those claims (burn == true).
-    ///      A positive delta (pool owes the hook) is not expected for a pure add, but is taken as
-    ///      claims for completeness rather than left unsettled. NON-CUSTODY (inv.6/24): value moves
-    ///      FROM the hook INTO the pool as liquidity; there is no path that moves it back out to any
-    ///      admin, and the position salt binds it to the hook.
-    ///
-    ///      DEPENDENCY (flagged, not hidden): the QUOTE-side settle burns claim balances the hook only
-    ///      holds if the bonding swap path settled the quote into the hook as claims. That bonding
-    ///      settlement is the separate review-critical "author fresh" completion (see CURRENT_STATE.md /
-    ///      docs/ARCHITECTURE.md §7). This function is the correct terminal shape; it is exercised
-    ///      end-to-end only once that upstream settlement lands.
-    function _settlePOLDeltas(PoolKey calldata key, Launch storage L, BalanceDelta callerDelta) internal {
-        bool tokenIsCurrency0 = (Currency.unwrap(key.currency0) == L.token);
-        int128 d0 = callerDelta.amount0();
-        int128 d1 = callerDelta.amount1();
-
-        // currency0 side
-        if (d0 < 0) {
-            uint256 owed0 = uint256(uint128(-d0));
-            // TOKEN side: claims-first, then mint the shortfall. QUOTE side: burn the bonding escrow.
-            if (tokenIsCurrency0) _settleTokenSide(key.currency0, L.token, owed0);
-            else key.currency0.settle(poolManager, address(this), owed0, true);
-        } else if (d0 > 0) {
-            key.currency0.take(poolManager, address(this), uint256(uint128(d0)), true);
-        }
-
-        // currency1 side
-        if (d1 < 0) {
-            uint256 owed1 = uint256(uint128(-d1));
-            if (tokenIsCurrency0) key.currency1.settle(poolManager, address(this), owed1, true);
-            else _settleTokenSide(key.currency1, L.token, owed1);
-        } else if (d1 > 0) {
-            key.currency1.take(poolManager, address(this), uint256(uint128(d1)), true);
-        }
-    }
-
-    /// @notice Pay `amount` of the launch-token side into the PoolManager, sourcing it from the
-    ///         hook's ERC-6909 claim balance FIRST and minting only the shortfall.
-    /// @dev REVIEW-CRITICAL (this is the supply-conservation hinge of the fresh settlement).
-    ///      The claim balance is exactly the curve inventory previous sellers handed back, so
-    ///      spending it before minting is what keeps
-    ///          totalSupply == tokensSold + heldClaims + disclosed pre-mint
-    ///      true after every buy, sell and at the flip. Minting first and letting claims pile up
-    ///      would inflate supply past the curve's backing on any buy/sell round trip (invariant 2).
-    ///      Minted tokens settle as a REAL transfer into the PoolManager (burn == false); reclaimed
-    ///      inventory settles by BURNING the claims (burn == true).
-    function _settleTokenSide(Currency tokenCur, address token, uint256 amount) internal {
-        if (amount == 0) return;
-        uint256 held = poolManager.balanceOf(address(this), tokenCur.toId());
-        uint256 fromClaims = held < amount ? held : amount;
-        if (fromClaims != 0) tokenCur.settle(poolManager, address(this), fromClaims, true);
-        uint256 shortfall = amount - fromClaims;
-        if (shortfall != 0) {
-            LaunchToken(token).mint(address(this), shortfall);
-            tokenCur.settle(poolManager, address(this), shortfall, false);
-        }
-    }
+    // _polLiquidityDelta, _settlePOLDeltas and _settleTokenSide moved to GraduationLib (round 6b).
 
     // --- swap-direction + amount decode (thin, authored against SwapParams) ---
 
