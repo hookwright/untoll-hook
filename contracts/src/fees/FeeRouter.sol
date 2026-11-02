@@ -117,6 +117,13 @@ abstract contract FeeRouter {
     }
 
     mapping(PoolId => BucketAccrual) internal _accrual;
+    /// @dev S3-3: true once any pool has booked a wei to the buyback bucket. The first vault set is
+    ///      immediate only while this is false; after it, the first set queues like any change.
+    bool internal _buybackAccrued;
+
+    function _markBuyback(uint256 scaled) internal {
+        if (scaled != 0 && !_buybackAccrued) _buybackAccrued = true;
+    }
 
     // Epochs: poolId => epochIndex => RewardEpoch. Current epoch index per pool tracked below.
     mapping(PoolId => mapping(uint256 => RewardEpoch)) internal _epochs;
@@ -178,6 +185,7 @@ abstract contract FeeRouter {
         a.treasuryAccrued += toTreasury;
         a.creatorAccrued += toCreator;
         a.sinkAccrued += toSink;
+        _markBuyback(toSink);
         // rewardPoolAccrued is booked below: bucket 3's destination depends on whether a scorer
         // exists. With no scorer the value is reserved instead (operator ruling, see below).
 
@@ -225,6 +233,7 @@ abstract contract FeeRouter {
                 // (invariant 14 holds; verified). The wash-proof floor RISES from 45% (ops 35 +
                 // reserve 10) to 70% in the orphaned case, so invariant 23 holds a fortiori.
                 a.sinkAccrued += toRewards;
+                _markBuyback(toRewards);
                 emit LaunchHookEvents.OrphanedRewardToReserve(poolId, toRewards / ACC_PRECISION);
             } else {
                 a.rewardPoolAccrued += toRewards;
@@ -339,6 +348,7 @@ abstract contract FeeRouter {
         a.creatorAccrued += toCreator;
         a.crewAccrued += toCrew;
         a.sinkAccrued += toBuyback;
+        _markBuyback(toBuyback);
         emit LaunchHookEvents.FeeSplit(
             poolId,
             fee,

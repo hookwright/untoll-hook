@@ -174,7 +174,11 @@ contract GateRound1Test is LaunchPoolBase {
         _swap(key, bob, _buyDir(key, launchToken), -int256(12 ether));
         // the whole gross pays the curve rate inside _bondingSwap, and the AMM remainder is not
         // charged a second time in afterSwap
-        assertApproxEqAbs(_booked(poolId) - b0, (12 ether * 200) / 10_000, 1, "crossing swap fee off");
+        // round 5 (S3-1): curve rate on the curve-filled quote, graduated rate on the overflow that
+        // filled on the seeded AMM, so the total sits strictly between 1.00% and 2.00% of the gross.
+        uint256 fee = _booked(poolId) - b0;
+        assertLt(fee, (12 ether * 200) / 10_000, "crossing swap fee at or above the curve rate on the whole gross");
+        assertGt(fee, (12 ether * 100) / 10_000, "crossing swap fee under the graduated rate");
     }
 
     // ------------------------------------------------------------ (3) TVL caps
@@ -257,6 +261,9 @@ contract GateRound1Test is LaunchPoolBase {
         hook.setCrewKey(poolId, address(this));
         vm.prank(crewKey);
         hook.setCrewKey(poolId, address(0xC4E8));
+        assertEq(hook.crewKeyOf(poolId), crewKey, "S3-4: a proposal must not move the key");
+        vm.prank(address(0xC4E8));
+        hook.acceptCrewKey(poolId);
         assertEq(hook.crewKeyOf(poolId), address(0xC4E8));
         assertTrue(hook.crewEscrowOf(poolId) != address(0));
     }
@@ -271,6 +278,9 @@ contract GateRound1Test is LaunchPoolBase {
         vm.prank(alice);
         vm.expectRevert(LaunchHookErrors.NotAuthorizedToUnpause.selector);
         hook.setBuybackVault(alice);
+        // round 5 (S3-3): buyback accrued first, so the first set queues behind the 48-hour delay
+        vm.warp(block.timestamp + 48 hours);
+        hook.executeBuybackVaultChange();
         hook.setBuybackVault(vault);
         vm.prank(alice); // anyone may trigger; value goes only to the vault
         hook.sweepBuyback(poolId);

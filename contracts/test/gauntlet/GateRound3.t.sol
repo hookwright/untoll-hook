@@ -231,6 +231,9 @@ contract GateRound3Test is LaunchPoolBase {
     function test_F4_sweepCannotBeRedirectedInsideDelay() public {
         _swap(key, alice, _buyDir(key, launchToken), -int256(4 ether));
         hook.setBuybackVault(vault1);
+        // round 5 (S3-3): buyback accrued first, so the first set queues behind the 48-hour delay
+        vm.warp(block.timestamp + 48 hours);
+        hook.executeBuybackVaultChange();
         hook.setBuybackVault(vault2); // the redirect attempt
         uint256 owed = hook.claimableBuyback(poolId);
         hook.sweepBuyback(poolId);

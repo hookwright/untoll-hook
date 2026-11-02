@@ -634,6 +634,9 @@ contract LaunchLifecycleTest is Test, Deployers {
         // Bucket [3], the UNTOLL buyback: swept to the protocol-set vault, anyone may trigger.
         address vault = address(0xB0B0);
         hook.setBuybackVault(vault);
+        // round 5 (S3-3): buyback accrued first, so the first set queues behind the 48-hour delay
+        vm.warp(block.timestamp + 48 hours);
+        hook.executeBuybackVaultChange();
         b = quote.balanceOf(vault);
         vm.prank(alice);
         hook.sweepBuyback(launchId);

@@ -11,6 +11,9 @@ import {BeforeSwapDelta, toBeforeSwapDelta} from "v4-core/types/BeforeSwapDelta.
 import {BalanceDelta, BalanceDeltaLibrary} from "v4-core/types/BalanceDelta.sol";
 import {Currency} from "v4-core/types/Currency.sol";
 import {TickMath} from "v4-core/libraries/TickMath.sol";
+import {SwapMath} from "v4-core/libraries/SwapMath.sol";
+import {ProtocolFeeLibrary} from "v4-core/libraries/ProtocolFeeLibrary.sol";
+import {StateLibrary} from "v4-core/libraries/StateLibrary.sol";
 import {SwapParams, ModifyLiquidityParams} from "v4-core/types/PoolOperation.sol";
 import {CurrencySettler} from "uniswap-hooks/utils/CurrencySettler.sol";
 import {POLMath} from "./curve/POLMath.sol";
@@ -47,6 +50,8 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     using BondingCurve for BondingCurve.Params;
     using BalanceDeltaLibrary for BalanceDelta;
     using CurrencySettler for Currency;
+    using ProtocolFeeLibrary for uint24;
+    using ProtocolFeeLibrary for uint16;
 
     // ----------------------------------------------------------------------------------------
     // Storage (spec 1.3): packed per-launch state. The hot bonding path touches slot 0 + 1.
@@ -195,6 +200,20 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         TransientSlot.tstore(TransientSlot.asUint256(_GRAD_FEE_SLOT), v);
     }
 
+    /// @dev S3-1: on a buy that CROSSES graduation, the exact quote the AMM leg must take for the
+    ///      overflow (stored +1 so zero means "not a crossing swap"). _afterSwap checks the raw AMM
+    ///      leg against it and refuses any other fill, so the graduated fee charged before the AMM
+    ///      ran is always exactly the rate on what filled. Cleared on read.
+    bytes32 private constant _CROSS_SPEC_SLOT = keccak256("untoll.launchhook.transient.crossSpec");
+
+    function _crossSpec() internal view returns (uint256) {
+        return TransientSlot.tload(TransientSlot.asUint256(_CROSS_SPEC_SLOT));
+    }
+
+    function _setCrossSpec(uint256 v) internal {
+        TransientSlot.tstore(TransientSlot.asUint256(_CROSS_SPEC_SLOT), v);
+    }
+
     // --- factory + governance (governable surface is deliberately almost nothing, spec 3.2) ---
 
     /// @notice The only address allowed to registerLaunch (the TokenFactory). Set once.
@@ -277,6 +296,11 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     /// @dev The values the guardian last wrote. Zero (a clone, or never set) reads as the default.
     uint256 internal _poolCapSet;
     uint256 internal _globalCapSet;
+    /// @dev S3-2: the PERMANENT values. Only a write at or above the permanent value (a raise)
+    ///      moves them; a write below is a lower that binds for CAP_LOWER_WINDOW and then hands
+    ///      back to these. Zero reads as the default.
+    uint256 internal _poolCapBase;
+    uint256 internal _globalCapBase;
     /// @notice The instant the guardian-set caps stop binding below the defaults.
     uint64 public capsExpiry;
 
@@ -301,6 +325,8 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     /// @notice The key allowed to sweep a pool's crew bucket. Set first by the protocol (deployOwner),
     ///         rotated afterwards only by the current key.
     mapping(PoolId => address) public crewKeyOf;
+    /// @notice S3-4: a rotation proposed by the current key, live only once the new key accepts.
+    mapping(PoolId => address) public pendingCrewKeyOf;
     /// @notice Where the buyback bucket is swept. The first set is the deploy wiring and is
     ///         immediate; every later change is queued behind BUYBACK_VAULT_DELAY (seat 2 F4).
     address public buybackVault;
@@ -669,6 +695,20 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             (uint256 tokensOut, uint256 quoteSpent, uint256 refund, bool reached) =
                 cp.fillWithCrossing(L.tokensSold, L.targetCursor, netQuoteIn);
 
+            // S3-1 (gate round 5): on a CROSSING buy the curve fee is re-sized on the quote the
+            // curve actually filled, grossed up so fee == feeBps of (quoteSpent + fee), rounded up.
+            // The rest of the gross is the overflow; it is priced on the graduated AMM below at the
+            // graduated rate on what fills there, and nothing is charged on any part that does not.
+            uint256 curveGross = grossQuoteIn;
+            if (reached && feeBps < BPS_DENOMINATOR) {
+                uint256 d = BPS_DENOMINATOR - feeBps;
+                uint256 f = (quoteSpent * feeBps) / d; // floored: the rate never exceeds feeBps
+                if (quoteSpent + f > grossQuoteIn) f = grossQuoteIn - quoteSpent;
+                fee = f;
+                curveGross = quoteSpent + f;
+                refund = grossQuoteIn - curveGross;
+            }
+
             // Effects: advance the cursor on the NET quote actually consumed by the curve.
             // GLOBAL TVL CAP: refuse the deposit that would push the normalised escrow over the
             // higher of the cap this pool registered under and the cap in force now, so a lowered
@@ -682,7 +722,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             // --- inv.1 conservation now closes: grossQuoteIn == quoteSpent(curve) + fee + refund ---
             uint256 curveFee = fee; // portion routed to the four-bucket split
             // --- inv.10: the PUNITIVE portion of the fee routes to POL, not the split (spec 1.6) ---
-            uint256 punitive = _punitivePortion(L, grossQuoteIn, feeBps);
+            uint256 punitive = _punitivePortion(L, curveGross, feeBps);
             if (punitive > 0) {
                 curveFee = fee > punitive ? fee - punitive : 0; // steady-state part still splits
                 _accrueTreasuryPOL(poolId, punitive); // deepen the floor; SnipeTaxToPOL emitted below
@@ -724,7 +764,19 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             // The hook OWES `tokensOut` of the launch token to the pool, which pays the buyer.
             _settleTokenSide(tokenCur, L.token, tokensOut);
 
-            if (reached) _graduate(poolId, key, L); // atomic flip inside this same swap callback
+            if (reached) {
+                _graduate(poolId, key, L); // atomic flip inside this same swap callback
+                // S3-1: the overflow (`refund`) now prices on the AMM the flip just seeded. Charge
+                // the graduated rate on the part of it that will fill, nothing on the rest, and pin
+                // the exact AMM leg so _afterSwap refuses any fill that differs from the charge.
+                (uint256 g, uint256 ammSpec) = _crossingOverflowFee(key, params, refund);
+                if (g > 0) {
+                    quoteCur.take(poolManager, address(this), g, true);
+                    consumedQuote += g;
+                    _setGradFee(g); // accrued into the split by _afterSwap, exactly what was taken
+                }
+                _setCrossSpec(ammSpec + 1);
+            }
 
             delta = toBeforeSwapDelta(int128(uint128(consumedQuote)), -int128(uint128(tokensOut)));
         } else {
@@ -986,6 +1038,16 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             uint256 fee = _gradFee();
             _setGradFee(0);
             int128 afterFee;
+            uint256 cs = _crossSpec();
+            if (cs != 0) {
+                // S3-1: the swap that crossed graduation. Its overflow leg must have filled exactly
+                // what beforeSwap charged for, else the graduated fee would sit on quote that never
+                // moved, or quote would move without its fee. Fail closed.
+                _setCrossSpec(0);
+                int128 cq = Currency.unwrap(key.currency0) == L.quoteCurrency ? delta.amount0() : delta.amount1();
+                uint256 cmoved = cq < 0 ? uint256(uint128(-cq)) : uint256(uint128(cq));
+                if (cmoved != cs - 1) revert LaunchHookErrors.GraduatedPartialFill();
+            }
             if (_gradSwap()) {
                 _setGradSwap(false);
                 // After-side cases, charged on the UNSPECIFIED currency, which is the quote:
@@ -1259,6 +1321,13 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         if (newPoolCap > MAX_POOL_CAP || newGlobalCap > MAX_GLOBAL_CAP) revert LaunchHookErrors.CapAboveHardLimit();
         uint256 floor_ = escrowedTotal;
         if (newGlobalCap < floor_) newGlobalCap = floor_;
+        // S3-2 (gate round 5): direction is per write. A write at or above the permanent value is a
+        // raise and becomes permanent; a write below it is a lower and expires back to the
+        // permanent value, never to itself. The escrow floor cannot turn a lower into a lasting
+        // value: escrow never exceeds the permanent cap, so a floored lower is either below it
+        // (expires) or equal to it (no change).
+        if (newPoolCap >= _permanentCap(_poolCapBase, DEFAULT_POOL_CAP)) _poolCapBase = newPoolCap;
+        if (newGlobalCap >= _permanentCap(_globalCapBase, DEFAULT_GLOBAL_CAP)) _globalCapBase = newGlobalCap;
         _poolCapSet = newPoolCap;
         _globalCapSet = newGlobalCap;
         uint64 expiry = uint64(block.timestamp) + CAP_LOWER_WINDOW;
@@ -1269,20 +1338,24 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
 
     /// @notice The effective per-pool cap (18-decimal units), bounding a graduation target at launch.
     function poolCap() public view returns (uint256) {
-        return _effectiveCap(_poolCapSet, DEFAULT_POOL_CAP);
+        return _effectiveCap(_poolCapSet, _poolCapBase, DEFAULT_POOL_CAP);
     }
 
     /// @notice The effective global cap (18-decimal units) on the normalised sum of bonding escrow.
     function globalCap() public view returns (uint256) {
-        return _effectiveCap(_globalCapSet, DEFAULT_GLOBAL_CAP);
+        return _effectiveCap(_globalCapSet, _globalCapBase, DEFAULT_GLOBAL_CAP);
     }
 
     /// @dev Inside the window the written value holds. Outside it a value under the default reads as
     ///      the default, so a lowered cap can never outlive the pause bound and a clone (storage 0,
     ///      expiry 0) reads the default.
-    function _effectiveCap(uint256 set, uint256 dflt) internal view returns (uint256) {
+    function _effectiveCap(uint256 set, uint256 base, uint256 dflt) internal view returns (uint256) {
         if (block.timestamp < capsExpiry) return set;
-        return set > dflt ? set : dflt;
+        return _permanentCap(base, dflt);
+    }
+
+    function _permanentCap(uint256 base, uint256 dflt) internal pure returns (uint256) {
+        return base > dflt ? base : dflt;
     }
 
     /// @dev Book a bonding deposit against the global cap (see the TVL CAPS block for the rule).
@@ -1328,8 +1401,26 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         if (current == address(0) ? msg.sender != deployOwner : msg.sender != current) {
             revert LaunchHookErrors.NotCrewKey();
         }
-        crewKeyOf[poolId] = key;
-        emit LaunchHookEvents.CrewKeySet(poolId, key);
+        if (current == address(0)) {
+            crewKeyOf[poolId] = key;
+            emit LaunchHookEvents.CrewKeySet(poolId, key);
+            return;
+        }
+        // S3-4 (gate round 5): a rotation is two-step. The current key only PROPOSES; the key
+        // stays with it until the proposed address proves it can call by accepting. An address
+        // that can never call can never become the key, so the escrow cannot strand.
+        pendingCrewKeyOf[poolId] = key;
+        emit LaunchHookEvents.CrewKeyProposed(poolId, current, key);
+    }
+
+    /// @notice The proposed crew key accepts the rotation (S3-4).
+    function acceptCrewKey(PoolId poolId) external {
+        if (msg.sender != pendingCrewKeyOf[poolId] || msg.sender == address(0)) {
+            revert LaunchHookErrors.NoPendingCrewKey();
+        }
+        crewKeyOf[poolId] = msg.sender;
+        delete pendingCrewKeyOf[poolId];
+        emit LaunchHookEvents.CrewKeySet(poolId, msg.sender);
     }
 
     function claimableCrew(PoolId poolId) external view returns (uint256) {
@@ -1354,7 +1445,8 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         if (msg.sender != deployOwner) revert LaunchHookErrors.NotAuthorizedToUnpause(); // owner-only
         if (vault == address(0)) revert LaunchHookErrors.ZeroAddress();
         address current = buybackVault;
-        if (current == address(0)) {
+        // S3-3 (gate round 5): the first set is immediate only while no buyback has accrued.
+        if (current == address(0) && !_buybackAccrued) {
             buybackVault = vault;
             emit LaunchHookEvents.BuybackVaultSet(vault);
             return;
@@ -1396,7 +1488,11 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///         the protocol-set vault.
     function sweepBuyback(PoolId poolId) external {
         address vault = buybackVault;
-        if (vault == address(0)) revert LaunchHookErrors.VaultNotSet();
+        if (vault == address(0)) {
+            // S3-3: a first vault queued behind the delay holds the escrow; the sweep waits for it.
+            if (pendingBuybackVault != address(0)) return;
+            revert LaunchHookErrors.VaultNotSet();
+        }
         uint256 amount = _settleBuybackSweep(poolId);
         _payout(poolId, vault, amount);
         emit LaunchHookEvents.BuybackSwept(poolId, vault, amount);
@@ -1789,6 +1885,44 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///        conservation identity meaningless. Skimming the quote OUT of a sell needs
     ///        afterSwapReturnDelta, which this hook deliberately does not request (least privilege),
     ///        so post-graduation SELLS currently pay no hook fee. Named, not hidden.
+    /// @dev S3-1: the graduated fee on a crossing buy's overflow `x` and the exact quote the AMM leg
+    ///      will take. If the seeded pool can absorb x minus the 1.00% fee before the swapper's price
+    ///      limit, the fee is 1.00% of x (the ordinary exact-input rule). Otherwise the AMM takes
+    ///      exactly its capacity c to the limit, the fee is grossed up on c only, and the unfilled
+    ///      remainder never leaves the swapper. A capacity misread fails closed in _afterSwap.
+    function _crossingOverflowFee(PoolKey calldata key, SwapParams calldata params, uint256 x)
+        internal
+        view
+        returns (uint256 g, uint256 ammSpec)
+    {
+        if (x == 0) return (0, 0);
+        uint256 gFull = (x * GRADUATED_FEE_BPS) / BPS_DENOMINATOR;
+        uint256 cap = _ammCapacity(key, params, x);
+        if (x - gFull <= cap) return (gFull, x - gFull);
+        g = cap == 0 ? 0 : _grossUpFee(cap);
+        return (g, cap);
+    }
+
+    /// @dev Quote the freshly seeded full-range POL position takes, exact-input, from the current
+    ///      price to the swapper's limit (clamped to the usable tick bound), at the pool's own swap
+    ///      fee. One SwapMath step: liquidity is constant across a full-range position.
+    function _ammCapacity(PoolKey calldata key, SwapParams calldata params, uint256 x) internal view returns (uint256) {
+        PoolId id = key.toId();
+        (uint160 p,, uint24 protocolFee, uint24 lpFee) = StateLibrary.getSlot0(poolManager, id);
+        uint128 liq = StateLibrary.getLiquidity(poolManager, id);
+        bool z = params.zeroForOne;
+        uint160 bound = z
+            ? TickMath.getSqrtPriceAtTick(TickMath.minUsableTick(key.tickSpacing))
+            : TickMath.getSqrtPriceAtTick(TickMath.maxUsableTick(key.tickSpacing));
+        uint160 lim = params.sqrtPriceLimitX96;
+        uint160 target = z ? (lim > bound ? lim : bound) : (lim < bound ? lim : bound);
+        if (z ? target >= p : target <= p) return 0;
+        uint16 pf = z ? protocolFee.getZeroForOneFee() : protocolFee.getOneForZeroFee();
+        uint24 swapFee = pf == 0 ? lpFee : pf.calculateSwapFee(lpFee);
+        (, uint256 amtIn,, uint256 feeAmt) = SwapMath.computeSwapStep(p, target, liq, -int256(x), swapFee);
+        return amtIn + feeAmt;
+    }
+
     function _graduatedFee(Launch storage L, PoolKey calldata key, SwapParams calldata params)
         internal
         view

@@ -66,5 +66,6 @@ library LaunchHookErrors {
     error NoPendingVault(); // no buyback vault change is queued
     error VaultChangeNotReady(); // the 48-hour buyback vault delay has not elapsed
     error CurveSlopeRoundsToZero(); // F7: target too small for the sellable supply at SCALE 1e36, refused at init
+    error NoPendingCrewKey(); // S3-4: acceptCrewKey called by an address that is not the proposed key
     error GraduatedPartialFill(); // a graduated swap whose fee is taken up front did not fill in full (round 4)
 }
