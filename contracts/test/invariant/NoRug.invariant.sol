@@ -19,6 +19,12 @@ contract NoRugInvariant is Test {
         pool = PoolId.wrap(bytes32(uint256(99)));
         router.setCreator(pool, creator);
         handler = new SplitHandler(router, pool, creator);
+        // DETERMINISM (gate round 2, 2026-11-02): open every run on a REAL fee event through the
+        // handler, so the ratchet and the anti-vacuity gate never depend on the fuzzer happening to
+        // pick a non-zero split. Before this, a seed whose run reverted on its first call (a lone
+        // sweepTreasury) ended with ghost_totalFee == 0 and failed afterInvariant. The gate itself is
+        // unchanged: it still asserts a fee was split and the high-water mark left zero.
+        handler.split(0, 1 ether);
         targetContract(address(handler));
     }
 

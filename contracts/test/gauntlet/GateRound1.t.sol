@@ -179,8 +179,10 @@ contract GateRound1Test is LaunchPoolBase {
     }
 
     function test_R3_poolCapRefusesCrossingDeposit() public {
+        // Read the cap BEFORE the prank: an argument expression is a call and would consume it.
+        uint256 g = hook.globalCap();
         vm.prank(pauseGuardian);
-        hook.setTvlCaps(5 ether, hook.globalCap());
+        hook.setTvlCaps(5 ether, g);
         _swap(key, alice, _buyDir(key, launchToken), -int256(4 ether)); // 3.92 escrowed
         vm.expectRevert();
         this.extSwap(key, alice, _buyDir(key, launchToken), -int256(2 ether)); // would reach 5.88
@@ -191,8 +193,9 @@ contract GateRound1Test is LaunchPoolBase {
     }
 
     function test_R3_globalCapRefusesCrossingDeposit() public {
+        uint256 pc = hook.poolCap(); // read before the prank (see above)
         vm.prank(pauseGuardian);
-        hook.setTvlCaps(hook.poolCap(), 15 ether);
+        hook.setTvlCaps(pc, 15 ether);
         (address tok, PoolId id, PoolKey memory k) = _launch(_params(uint96(TARGET)));
         _swap(key, alice, _buyDir(key, launchToken), -int256(9 ether)); // 8.82 in pool A
         vm.expectRevert();

@@ -96,7 +96,7 @@ contract GauntletTest is LaunchPoolBase {
     }
 
     function _std() internal pure returns (uint16[4] memory b) {
-        b = [uint16(4500), 3000, 2500, 0];
+        b = [uint16(1500), 4500, 2500, 1500]; // the locked split (ruling 2026-10-31), fixture update gate round 2
     }
 
     function _launch(ILaunchHook.LaunchParams memory p) internal returns (address tok, PoolId id, PoolKey memory k) {
@@ -154,7 +154,7 @@ contract GauntletTest is LaunchPoolBase {
         (uint256 b0,) = _booked(poolId);
         _buy(alice, amt);
         (uint256 b1,) = _booked(poolId);
-        assertApproxEqAbs(b1 - b0, (amt * TRADE_FEE_BPS) / 10_000, 1, "graduated buy fee != bps");
+        assertApproxEqAbs(b1 - b0, (amt * hook.GRADUATED_FEE_BPS()) / 10_000, 1, "graduated buy fee != bps"); // graduated rate 1.00%
     }
 
     /// CHAIR PROPERTY: post-graduation sells charge the hook fee. Expected to FAIL on this tree.
@@ -205,7 +205,7 @@ contract GauntletTest is LaunchPoolBase {
         target = uint96(bound(target, 1e15, 1e24));
         supply = uint128(bound(supply, 1e21, 1e30));
         over = bound(over, 0, 3);
-        ILaunchHook.LaunchParams memory p = _params(target, supply, 100, _std());
+        ILaunchHook.LaunchParams memory p = _params(target, supply, 200, _std());
         address tok;
         PoolId id;
         bool launched;
@@ -305,8 +305,10 @@ contract GauntletTest is LaunchPoolBase {
     // ================================================================ G3. splitter
     function testFuzz_G3_factoryRejectsSplitNot100(uint16[4] memory b) public {
         uint256 sum = uint256(b[0]) + b[1] + b[2] + b[3];
-        ILaunchHook.LaunchParams memory p = _params(uint96(TARGET), uint128(CURVE_SUPPLY), 100, b);
-        if (sum != 10_000) {
+        ILaunchHook.LaunchParams memory p = _params(uint96(TARGET), uint128(CURVE_SUPPLY), 200, b);
+        // Gate round 2: a split summing to 100% is still refused unless it IS the locked split.
+        bool locked = b[0] == 1500 && b[1] == 4500 && b[2] == 2500 && b[3] == 1500;
+        if (sum != 10_000 || !locked) {
             vm.expectRevert(LaunchHookErrors.InvalidBucketSplit.selector);
             this.extLaunch(p);
         } else {
@@ -370,7 +372,7 @@ contract GauntletTest is LaunchPoolBase {
         vm.prank(pauseGuardian);
         hook.pauseNewLaunches(7 days);
 
-        ILaunchHook.LaunchParams memory p = _params(uint96(TARGET), uint128(CURVE_SUPPLY), 100, _std());
+        ILaunchHook.LaunchParams memory p = _params(uint96(TARGET), uint128(CURVE_SUPPLY), 200, _std());
         vm.expectRevert(LaunchHookErrors.NewLaunchesArePaused.selector);
         this.extLaunch(p);
 
@@ -396,7 +398,7 @@ contract GauntletTest is LaunchPoolBase {
         hook.pauseNewLaunches(7 days);
         vm.stopPrank();
         vm.warp(block.timestamp + 6 days); // day 18 since the first pause
-        ILaunchHook.LaunchParams memory p = _params(uint96(TARGET), uint128(CURVE_SUPPLY), 100, _std());
+        ILaunchHook.LaunchParams memory p = _params(uint96(TARGET), uint128(CURVE_SUPPLY), 200, _std());
         vm.expectRevert(LaunchHookErrors.NewLaunchesArePaused.selector);
         this.extLaunch(p);
     }
@@ -412,7 +414,7 @@ contract GauntletTest is LaunchPoolBase {
     /// CHAIR PROPERTY: a per-pool TVL cap exists. Expected to FAIL.
     function test_G6_perPoolTvlCapExists() public {
         ILaunchHook.LaunchParams memory p =
-            _params(uint96(1_000_000 ether), uint128(1_000_000_000 ether), 100, _std());
+            _params(uint96(1_000_000 ether), uint128(1_000_000_000 ether), 200, _std());
         (address tok, PoolId id, PoolKey memory k) = this.extLaunchK(p);
         _swap(k, alice, _buyDir(k, tok), -int256(500_000 ether));
         (uint256 raised,) = hook.progressOf(id);
@@ -425,7 +427,7 @@ contract GauntletTest is LaunchPoolBase {
         uint256 total;
         for (uint256 i = 0; i < 5; i++) {
             ILaunchHook.LaunchParams memory p =
-                _params(uint96(1_000_000 ether), uint128(1_000_000_000 ether), 100, _std());
+                _params(uint96(1_000_000 ether), uint128(1_000_000_000 ether), 200, _std());
             (address tok, PoolId id, PoolKey memory k) = this.extLaunchK(p);
             _swap(k, alice, _buyDir(k, tok), -int256(200_000 ether));
             (uint256 r,) = hook.progressOf(id);
@@ -439,7 +441,7 @@ contract GauntletTest is LaunchPoolBase {
     /// T5: anyone can launch naming any creator, and squat that creator's (name, symbol) address.
     function test_T5_measure_launchSquatting() public {
         address victim = address(0x5EED);
-        ILaunchHook.LaunchParams memory p = _params(uint96(TARGET), uint128(CURVE_SUPPLY), 100, _std());
+        ILaunchHook.LaunchParams memory p = _params(uint96(TARGET), uint128(CURVE_SUPPLY), 200, _std());
         p.creator = victim;
         vm.prank(eve);
         factory.launch(Currency.wrap(address(quote)), "Victim", "VIC", p);
@@ -449,12 +451,21 @@ contract GauntletTest is LaunchPoolBase {
     }
 
     /// T6: tradeFeeBps above the derived snipe start (9473) bricks swaps inside the snipe window.
+    ///     GATE ROUND 2 (2026-11-02): the fee is locked in the hook (CURVE_FEE_BPS = 200), so the
+    ///     bricking launch can no longer be constructed. The measurement now proves the closure at
+    ///     both ends: the 9600 launch is refused at the entry point, and a launch on the locked rate
+    ///     with the same 100-block window trades inside the window.
     function test_T6_measure_feeAboveSnipeStartBricksWindow() public {
         ILaunchHook.LaunchParams memory p = _params(uint96(TARGET), uint128(CURVE_SUPPLY), 9600, _std());
         p.snipeWindow = 100;
+        vm.expectRevert(LaunchHookErrors.FeeNotLocked.selector);
+        this.extLaunchK(p);
+
+        p.tradeFeeBps = 200;
         (address tok,, PoolKey memory k) = this.extLaunchK(p);
-        vm.expectRevert();
-        this.extSwap(k, alice, _buyDir(k, tok), -int256(1 ether));
+        uint256 before = LaunchToken(tok).balanceOf(alice);
+        this.extSwap(k, alice, _buyDir(k, tok), -int256(1 ether)); // inside the window, not bricked
+        assertGt(LaunchToken(tok).balanceOf(alice), before, "a locked-rate launch is bricked in its window");
     }
 
     /// T3: bucket 3 (participation, 25%) is metered to the ROUTER for every routed trade. The real

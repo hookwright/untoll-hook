@@ -8,7 +8,8 @@ import {HookTestBase} from "../integration/HookTestBase.sol";
 
 contract AntiSniperTest is HookTestBase {
     // The launch registered by HookTestBase.setUp under a fresh curve.
-    // snipeStartBps = 500 (5%), tradeFeeBps = 100 (1%), snipeWindow = 20 blocks.
+    // snipeStartBps = 500 (5%), snipeWindow = 20 blocks. The steady curve rate is the hook's LOCKED
+    // CURVE_FEE_BPS = 200 (2.00%, node ruling 2026-10-31); the launch's own fee field no longer sets it.
 
     // --- Invariant 10: the decaying fee is monotone non-increasing over the window ---
 
@@ -27,10 +28,11 @@ contract AntiSniperTest is HookTestBase {
     function test_decayingFee_endpoints() public {
         vm.roll(launchBlock); // block 0 of the window
         assertEq(hook.exposed_currentFeeBps(poolId), 500);
+        assertEq(hook.CURVE_FEE_BPS(), 200, "locked curve rate is not 2.00%");
         vm.roll(launchBlock + 20); // window closed
-        assertEq(hook.exposed_currentFeeBps(poolId), 100);
+        assertEq(hook.exposed_currentFeeBps(poolId), 200);
         vm.roll(launchBlock + 1000); // long after
-        assertEq(hook.exposed_currentFeeBps(poolId), 100);
+        assertEq(hook.exposed_currentFeeBps(poolId), 200);
     }
 
     /// STATUS: BLOCKED-ON-SEAM. This exercises the REAL _enforceSnipeCap, which reads _swapper() (a
@@ -72,7 +74,7 @@ contract AntiSniperTest is HookTestBase {
 
     function test_decay_reference() public {
         uint16 start = 500;
-        uint16 steady = 100;
+        uint16 steady = 200; // locked curve rate
         uint64 window = 20;
         uint256 prev = type(uint256).max;
         for (uint256 elapsed = 0; elapsed <= 30; ++elapsed) {

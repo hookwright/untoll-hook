@@ -21,6 +21,7 @@ import {LaunchToken} from "../../src/token/LaunchToken.sol";
 import {TokenFactory} from "../../src/token/TokenFactory.sol";
 import {ILaunchHook} from "../../src/interfaces/ILaunchHook.sol";
 import {BondingCurve} from "../../src/curve/BondingCurve.sol";
+import {LaunchHookErrors} from "../../src/interfaces/Errors.sol";
 
 contract LaunchLifecycleTest is Test, Deployers {
     using PoolIdLibrary for PoolKey;
@@ -458,10 +459,18 @@ contract LaunchLifecycleTest is Test, Deployers {
 
         _buy(alice, 1 ether); // a post-graduation trade
 
-        // The hook COLLECTED its 1% off the input (as claims) and the splitter accrued exactly that.
+        // The hook COLLECTED the GRADUATED rate (1.00%, ruling 2026-10-31; the curve rate is 2.00%)
+        // off the input (as claims) and the splitter accrued exactly that, creator share 45%.
+        assertEq(hook.GRADUATED_FEE_BPS(), 100, "locked graduated rate is not 1.00%");
         uint256 collected = _hookQuoteClaims() - claimsBefore;
-        assertEq(collected, (1 ether * uint256(TRADE_FEE_BPS)) / 10_000, "graduated fee not collected");
+        assertEq(collected, (1 ether * uint256(hook.GRADUATED_FEE_BPS())) / 10_000, "graduated fee not collected");
         assertGt(hook.claimableCreatorFee(launchId), creatorBefore, "splitter did not accrue");
+        assertApproxEqAbs(
+            hook.claimableCreatorFee(launchId) - creatorBefore,
+            (collected * hook.CREATOR_BPS()) / 10_000,
+            1,
+            "creator share of the graduated fee is not 45%"
+        );
 
         // The swapper paid the hook fee PLUS whatever the AMM actually filled. Before the POL curve
         // reserve landed the pool had no liquidity, so the AMM filled nothing and this was exactly
@@ -526,37 +535,41 @@ contract LaunchLifecycleTest is Test, Deployers {
         assertEq(claimsBefore - _hookQuoteClaims(), paid, "claims burned must equal the amount paid");
     }
 
-    /// @dev THE METERED ACTOR IS THE ROUTER, NOT THE END USER, and this test claims as the router
-    ///      on purpose. v4 passes `msg.sender` of `PoolManager.swap` to beforeSwap/afterSwap, which
-    ///      for any routed trade is the router contract, so `PoolSwapTest` is what carries alice's
-    ///      bucket-3 activity score. That is a REAL, OPEN defect (it is why the per-wallet snipe cap
-    ///      is per-router), it is flagged in `CURRENT_STATE.md` section 4 item 2, and fixing it needs
-    ///      a hookData convention that is an operator decision, not a test change.
-    ///
-    ///      This test does not paper over it and does not pretend alice scores. It asserts the
-    ///      narrow thing it is here to assert: `_payout` moves real quote on the REWARD path, to
-    ///      whichever address the meter credited. Whether that address is the right one is the
-    ///      separate open question.
+    /// @dev UPDATED 2026-11-02 (gate round 2) to the locked split. Bucket [2] is no longer an
+    ///      activity-metered participant pool: under the node ruling of 2026-10-31 it is the token's
+    ///      own CREW (25%), a single-beneficiary accrual swept only by the pool's registered crew key.
+    ///      The designed change: no trader (neither alice nor the router the old meter saw) accrues a
+    ///      participant reward, and the 25% sits in the crew escrow until the crew key sweeps it. The
+    ///      payout property is unchanged: `_payout` moves real quote on this bucket's path, the view
+    ///      equals the amount paid, and the claims burned equal the amount paid.
     function test_payout_participantReceivesRealQuote() public {
         _graduateAndAccrue();
 
-        address metered = address(swapRouter);
+        // No trader is a participant any more (designed change, not a loss of coverage).
         uint256 epoch = hook.currentEpoch(launchId);
-        uint256 owed = hook.claimableRewards(launchId, metered, epoch);
-        assertGt(owed, 0, "nothing accrued to the metered actor: the test proves nothing");
-        assertEq(
-            hook.claimableRewards(launchId, alice, epoch),
-            0,
-            "alice is expected to score nothing: the meter sees the router (open defect)"
-        );
+        assertEq(hook.claimableRewards(launchId, address(swapRouter), epoch), 0, "router still metered");
+        assertEq(hook.claimableRewards(launchId, alice, epoch), 0, "trader still metered");
 
-        uint256 balBefore = quote.balanceOf(metered);
+        uint256 owed = hook.claimableCrew(launchId);
+        assertGt(owed, 0, "nothing accrued to the crew escrow: the test proves nothing");
+        assertTrue(hook.crewEscrowOf(launchId) != address(0), "no crew escrow identity");
 
-        vm.prank(metered);
-        hook.claimRewards(launchId, epoch);
+        // Before a crew key is registered nobody can sweep.
+        address crewKey = address(0xC4E3);
+        vm.prank(alice);
+        vm.expectRevert(LaunchHookErrors.NotCrewKey.selector);
+        hook.sweepCrew(launchId, alice);
+        hook.setCrewKey(launchId, crewKey); // first set: the protocol (deployOwner = this test)
 
-        // The view and the claim path share one definition, so the quoted amount is exactly payable.
-        assertEq(quote.balanceOf(metered) - balBefore, owed, "the view quoted a balance the claim could not pay");
+        uint256 balBefore = quote.balanceOf(crewKey);
+        uint256 claimsBefore = _hookQuoteClaims();
+        vm.prank(crewKey);
+        hook.sweepCrew(launchId, crewKey);
+
+        // The view and the sweep share one definition, so the quoted amount is exactly payable.
+        assertEq(quote.balanceOf(crewKey) - balBefore, owed, "the view quoted a balance the sweep could not pay");
+        assertEq(claimsBefore - _hookQuoteClaims(), owed, "claims burned must equal the amount paid");
+        assertEq(hook.claimableCrew(launchId), 0, "the crew watermark did not advance");
     }
 
     /// A claim pays ONCE. The second attempt reverts rather than paying twice or paying zero.
@@ -601,18 +614,21 @@ contract LaunchLifecycleTest is Test, Deployers {
         hook.claimCreatorFee(launchId);
         paid += quote.balanceOf(creator) - b;
 
-        // The metered actor is the router, not the end user (see the note on
-        // test_payout_participantReceivesRealQuote). Claim as whoever the meter actually credited,
-        // because the point here is to drain every bucket, not to relitigate who should hold it.
-        address metered = address(swapRouter);
-        // Resolve the epoch BEFORE pranking. Passing `hook.currentEpoch(...)` inline would make its
-        // own call consume the prank, so `claimRewards` would arrive from the test contract (which
-        // scored nothing) and revert NothingToClaim. Same trap `_swap` documents for the price limit.
-        uint256 epoch = hook.currentEpoch(launchId);
-        b = quote.balanceOf(metered);
-        vm.prank(metered);
-        hook.claimRewards(launchId, epoch);
-        paid += quote.balanceOf(metered) - b;
+        // Bucket [2], the crew (locked split, 2026-11-02): swept by the registered crew key.
+        address crewKey = address(0xC4E3);
+        hook.setCrewKey(launchId, crewKey); // deployOwner = this test
+        b = quote.balanceOf(crewKey);
+        vm.prank(crewKey);
+        hook.sweepCrew(launchId, crewKey);
+        paid += quote.balanceOf(crewKey) - b;
+
+        // Bucket [3], the UNTOLL buyback: swept to the protocol-set vault, anyone may trigger.
+        address vault = address(0xB0B0);
+        hook.setBuybackVault(vault);
+        b = quote.balanceOf(vault);
+        vm.prank(alice);
+        hook.sweepBuyback(launchId);
+        paid += quote.balanceOf(vault) - b;
 
         b = quote.balanceOf(treasury);
         vm.prank(alice);
@@ -620,6 +636,9 @@ contract LaunchLifecycleTest is Test, Deployers {
         paid += quote.balanceOf(treasury) - b;
 
         assertGt(paid, 0, "nothing was withdrawable");
+        assertEq(hook.claimableCreatorFee(launchId), 0, "creator bucket not drained");
+        assertEq(hook.claimableCrew(launchId), 0, "crew bucket not drained");
+        assertEq(hook.claimableBuyback(launchId), 0, "buyback bucket not drained");
         assertLe(paid, claimsBefore, "the hook paid out more than it held");
         assertEq(claimsBefore - _hookQuoteClaims(), paid, "claims burned must equal the total paid");
         // The POL position is not a bucket and no claim path can settle against it (inv. 6 / 24).

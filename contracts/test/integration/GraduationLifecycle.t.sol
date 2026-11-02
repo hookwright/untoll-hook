@@ -3,6 +3,7 @@ pragma solidity 0.8.26;
 
 import {HookTestBase} from "./HookTestBase.sol";
 import {ILaunchHook} from "../../src/interfaces/ILaunchHook.sol";
+import {LaunchHookErrors} from "../../src/interfaces/Errors.sol";
 import {LaunchToken} from "../../src/token/LaunchToken.sol";
 import {SwapParams} from "v4-core/types/PoolOperation.sol";
 import {PoolSwapTest} from "v4-core/test/PoolSwapTest.sol";
@@ -27,10 +28,35 @@ contract GraduationLifecycleTest is HookTestBase {
         // LaunchAlreadyExists. There is no other function that mutates these fields (by inspection of
         // ILaunchHook: only views + claims + pause exist). This is the immutability property.
         assertEq(uint256(hook.exposed_phase(poolId)), uint256(ILaunchHook.Phase.Bonding));
-        // The bucketBps snapshot is Model A (bucket 4 == 0) and cannot be re-weighted.
+        // The bucketBps snapshot is the LOCKED split (node ruling 2026-10-31: protocol 15, creator 45,
+        // crew 25, buyback 15) and equals the hook's constants; it cannot be re-weighted.
         uint16[4] memory b = hook.exposed_bucketBps(poolId);
-        assertEq(b[3], 0);
+        assertEq(b[0], hook.PROTOCOL_BPS());
+        assertEq(b[1], hook.CREATOR_BPS());
+        assertEq(b[2], hook.CREW_BPS());
+        assertEq(b[3], hook.BUYBACK_BPS());
+        assertEq(b[0], 1500);
+        assertEq(b[1], 4500);
+        assertEq(b[2], 2500);
+        assertEq(b[3], 1500);
         assertEq(uint256(b[0]) + b[1] + b[2] + b[3], 10_000);
+
+        // The second registration, through the REAL factory-gated path, reverts LaunchAlreadyExists
+        // even with valid locked params: the snapshot is written once.
+        ILaunchHook.LaunchParams memory p;
+        p.creator = alice;
+        p.graduationTarget = 20 ether;
+        p.curveSupply = 1_000_000 ether;
+        p.snipeWindow = 1;
+        p.tradeFeeBps = 200;
+        p.snipeStartBps = 500;
+        p.perWalletCapBps = 100;
+        p.bucketBps = [uint16(1500), 4500, 2500, 1500];
+        vm.prank(address(factory));
+        vm.expectRevert(LaunchHookErrors.LaunchAlreadyExists.selector);
+        hook.registerLaunch(key, launchToken, p);
+        uint16[4] memory after_ = hook.exposed_bucketBps(poolId);
+        assertEq(after_[1], b[1]);
     }
 
     // --- the full lifecycle (BLOCKED-ON-SEAM) ---
