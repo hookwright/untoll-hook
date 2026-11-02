@@ -5,6 +5,7 @@ import {PoolId} from "v4-core/types/PoolId.sol";
 import {ILaunchHook} from "../interfaces/ILaunchHook.sol";
 import {LaunchHookEvents} from "../interfaces/Events.sol";
 import {LaunchHookErrors} from "../interfaces/Errors.sol";
+import {FeeLib} from "./FeeLib.sol";
 
 /// @title FeeRouter
 /// @notice The atomic four-bucket fee-split router (spec 1.8), ACCRUE-ONLY on the swap hot path.
@@ -338,25 +339,10 @@ abstract contract FeeRouter {
     ///         No activity metering and no epoch: the crew bucket is a single-beneficiary accrual.
     function _accrueLockedSplit(PoolId poolId, uint256 fee, uint16[4] memory bucketBps) internal {
         if (fee == 0) return;
-        uint256 feeScaled = fee * ACC_PRECISION;
-        uint256 toCreator = (feeScaled * bucketBps[1]) / BPS_DENOMINATOR;
-        uint256 toCrew = (feeScaled * bucketBps[2]) / BPS_DENOMINATOR;
-        uint256 toBuyback = (feeScaled * bucketBps[3]) / BPS_DENOMINATOR;
-        uint256 toProtocol = feeScaled - toCreator - toCrew - toBuyback;
-        BucketAccrual storage a = _accrual[poolId];
-        a.treasuryAccrued += toProtocol;
-        a.creatorAccrued += toCreator;
-        a.crewAccrued += toCrew;
-        a.sinkAccrued += toBuyback;
-        _markBuyback(toBuyback);
-        emit LaunchHookEvents.FeeSplit(
-            poolId,
-            fee,
-            toProtocol / ACC_PRECISION,
-            toCreator / ACC_PRECISION,
-            toCrew / ACC_PRECISION,
-            toBuyback / ACC_PRECISION
-        );
+        // Round 6 (EIP-170): the split arithmetic, the four storage increments and the FeeSplit event
+        // run in the linked FeeLib by DELEGATECALL, verbatim (same storage, same emitter). The S3-3
+        // flag is then set from the returned buyback share, as before.
+        _markBuyback(FeeLib.accrueLockedSplit(_accrual[poolId], poolId, fee, bucketBps));
     }
 
     /// @notice Settle a crew sweep (effect before the derived contract's interaction).

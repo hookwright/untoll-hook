@@ -55,7 +55,7 @@ library BondingCurve {
     /// @param s0 tokens sold before the buy
     /// @param s1 tokens sold after the buy (must be >= s0)
     /// @return cost quote-wei required
-    function costToBuy(Params memory p, uint256 s0, uint256 s1) internal pure returns (uint256 cost) {
+    function costToBuy(Params memory p, uint256 s0, uint256 s1) public pure returns (uint256 cost) {
         require(s1 >= s0, "curve: s1<s0");
         uint256 dS = s1 - s0;
         uint256 linear = p.basePrice * dS; // basePrice * (s1 - s0)
@@ -65,7 +65,7 @@ library BondingCurve {
 
     /// @notice Quote returned when selling the cursor down from `s0` to `s1` (s0 > s1). Symmetric
     ///         to costToBuy (burn path); the curve buys tokens back at the same integral.
-    function refundToSell(Params memory p, uint256 s0, uint256 s1) internal pure returns (uint256 refund) {
+    function refundToSell(Params memory p, uint256 s0, uint256 s1) public pure returns (uint256 refund) {
         require(s0 >= s1, "curve: s0<s1");
         // Same integral, evaluated over [s1, s0]; identical closed form.
         refund = costToBuy(p, s1, s0);
@@ -98,7 +98,7 @@ library BondingCurve {
     /// @return refund unspent quote to return to the buyer (0 unless the target was reached)
     /// @return reachedTarget true if this fill lands the cursor exactly at sTarget (flip trigger)
     function fillWithCrossing(Params memory p, uint256 s0, uint256 sTarget, uint256 quoteIn)
-        internal
+        public
         pure
         returns (uint256 tokensOut, uint256 quoteSpent, uint256 refund, bool reachedTarget)
     {
@@ -130,7 +130,7 @@ library BondingCurve {
     ///      correction loop is BOUNDED (at most a couple of iterations), never unbounded (gas-DoS
     ///      safe, Mastering Ethereum gas-metering).
     /// @return n max tokens buyable with quoteIn from s0
-    function tokensForQuote(Params memory p, uint256 s0, uint256 quoteIn) internal pure returns (uint256 n) {
+    function tokensForQuote(Params memory p, uint256 s0, uint256 quoteIn) public pure returns (uint256 n) {
         if (quoteIn == 0) return 0;
         uint256 c = quoteIn * SCALE;
         if (p.slope == 0) {
@@ -201,7 +201,7 @@ library BondingCurve {
     /// @notice Cursor position `sTarget` at which cumulative quote raised equals `target`.
     /// @dev Solves costToBuy(p, 0, sTarget) == target for sTarget (from a fresh curve). Reused at
     ///      init to precompute the graduation cursor once, so the hot path never recomputes it.
-    function targetCursor(Params memory p, uint256 target) internal pure returns (uint256) {
+    function targetCursor(Params memory p, uint256 target) public pure returns (uint256) {
         return tokensForQuote(p, 0, target);
     }
 
@@ -222,7 +222,7 @@ library BondingCurve {
     /// @notice Integer square root (Babylonian). Bounded iteration count (~ log2(x)); not unbounded.
     ///         A standard, boring helper (G12: reuse the known-correct algorithm, do not invent one).
     ///         Public so the hook can reuse it for the sqrtPriceX96 encoding at the flip.
-    function sqrt(uint256 x) internal pure returns (uint256 y) {
+    function sqrt(uint256 x) public pure returns (uint256 y) {
         if (x == 0) return 0;
         uint256 z = (x + 1) / 2;
         y = x;

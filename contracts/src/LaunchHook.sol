@@ -20,6 +20,8 @@ import {POLMath} from "./curve/POLMath.sol";
 
 import {FeeRouter} from "./fees/FeeRouter.sol";
 import {BondingCurve} from "./curve/BondingCurve.sol";
+import {LaunchMath} from "./curve/LaunchMath.sol";
+import {LaunchAdmin} from "./admin/LaunchAdmin.sol";
 import {ILaunchHook} from "./interfaces/ILaunchHook.sol";
 import {IHookToken} from "./interfaces/IHookToken.sol";
 import {LaunchToken} from "./token/LaunchToken.sol";
@@ -136,7 +138,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///      locked. ABOVE the balance point the excess tokens are simply never minted (the token side
     ///      is claims-first, mint-the-shortfall in `_settleTokenSide`), which costs nobody anything.
     ///      So the safe side to land on is at or slightly above R, which is where 3500 sits.
-    uint256 internal constant POL_RESERVE_BPS = 3500;
+    uint256 internal constant POL_RESERVE_BPS = LaunchMath.POL_RESERVE_BPS; // 3500, one source
 
     /// @notice TRANSIENT all-entry-point guard for the Graduating state (spec 1.5, invariant 3).
     ///         True ONLY inside the flip's own POL-seeding call, so beforeAddLiquidity can
@@ -329,12 +331,24 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     mapping(PoolId => address) public pendingCrewKeyOf;
     /// @notice Where the buyback bucket is swept. The first set is the deploy wiring and is
     ///         immediate; every later change is queued behind BUYBACK_VAULT_DELAY (seat 2 F4).
-    address public buybackVault;
-    /// @notice A queued vault change and the earliest instant it can take effect.
-    address public pendingBuybackVault;
-    uint64 public pendingBuybackVaultEta;
+    ///         Round 6: vault, queued vault and eta live in one LaunchAdmin.VaultTimelock; the three
+    ///         public getters below read it, so the external surface is unchanged.
+    LaunchAdmin.VaultTimelock internal _vaultLock;
     /// @notice The delay on any buyback vault change after the first: 48 hours.
-    uint64 public constant BUYBACK_VAULT_DELAY = 48 hours;
+    uint64 public constant BUYBACK_VAULT_DELAY = LaunchAdmin.BUYBACK_VAULT_DELAY;
+
+    function buybackVault() external view returns (address) {
+        return _vaultLock.vault;
+    }
+
+    /// @notice A queued vault change and the earliest instant it can take effect.
+    function pendingBuybackVault() external view returns (address) {
+        return _vaultLock.pending;
+    }
+
+    function pendingBuybackVaultEta() external view returns (uint64) {
+        return _vaultLock.eta;
+    }
 
     /// @param _poolManager the v4 PoolManager (chain-agnostic; Robinhood Chain target at deploy)
     /// @param _treasury bucket-1 recipient
@@ -1395,32 +1409,14 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     /// @notice Register or rotate a pool's crew key. First set: protocol (deployOwner) only.
     ///         After that: only the current crew key can rotate it, so the protocol cannot redirect it.
     function setCrewKey(PoolId poolId, address key) external {
-        if (key == address(0)) revert LaunchHookErrors.ZeroAddress();
-        if (_launch[poolId].token == address(0)) revert LaunchHookErrors.LaunchNotFound();
-        address current = crewKeyOf[poolId];
-        if (current == address(0) ? msg.sender != deployOwner : msg.sender != current) {
-            revert LaunchHookErrors.NotCrewKey();
-        }
-        if (current == address(0)) {
-            crewKeyOf[poolId] = key;
-            emit LaunchHookEvents.CrewKeySet(poolId, key);
-            return;
-        }
-        // S3-4 (gate round 5): a rotation is two-step. The current key only PROPOSES; the key
-        // stays with it until the proposed address proves it can call by accepting. An address
-        // that can never call can never become the key, so the escrow cannot strand.
-        pendingCrewKeyOf[poolId] = key;
-        emit LaunchHookEvents.CrewKeyProposed(poolId, current, key);
+        // Round 6 (EIP-170): checks, writes and events run in the linked LaunchAdmin by DELEGATECALL,
+        // verbatim: msg.sender is the caller, the storage is this hook's, the emitter is this hook.
+        LaunchAdmin.setCrewKey(crewKeyOf, pendingCrewKeyOf, poolId, key, _launch[poolId].token, deployOwner);
     }
 
     /// @notice The proposed crew key accepts the rotation (S3-4).
     function acceptCrewKey(PoolId poolId) external {
-        if (msg.sender != pendingCrewKeyOf[poolId] || msg.sender == address(0)) {
-            revert LaunchHookErrors.NoPendingCrewKey();
-        }
-        crewKeyOf[poolId] = msg.sender;
-        delete pendingCrewKeyOf[poolId];
-        emit LaunchHookEvents.CrewKeySet(poolId, msg.sender);
+        LaunchAdmin.acceptCrewKey(crewKeyOf, pendingCrewKeyOf, poolId);
     }
 
     function claimableCrew(PoolId poolId) external view returns (uint256) {
@@ -1442,41 +1438,18 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///         later call only QUEUES the change behind BUYBACK_VAULT_DELAY (48 hours), during which
     ///         every sweep still pays the current vault and the change is public on-chain (F4).
     function setBuybackVault(address vault) external {
-        if (msg.sender != deployOwner) revert LaunchHookErrors.NotAuthorizedToUnpause(); // owner-only
-        if (vault == address(0)) revert LaunchHookErrors.ZeroAddress();
-        address current = buybackVault;
-        // S3-3 (gate round 5): the first set is immediate only while no buyback has accrued.
-        if (current == address(0) && !_buybackAccrued) {
-            buybackVault = vault;
-            emit LaunchHookEvents.BuybackVaultSet(vault);
-            return;
-        }
-        uint64 eta = uint64(block.timestamp) + BUYBACK_VAULT_DELAY;
-        pendingBuybackVault = vault;
-        pendingBuybackVaultEta = eta;
-        emit LaunchHookEvents.BuybackVaultChangeQueued(current, vault, eta);
+        LaunchAdmin.setBuybackVault(_vaultLock, vault, _buybackAccrued, deployOwner);
     }
 
     /// @notice Apply a queued vault change once its delay has elapsed. Anyone may call it: the
     ///         48-hour window, not the caller, is the protection, and the owner can cancel inside it.
     function executeBuybackVaultChange() external {
-        address pending = pendingBuybackVault;
-        if (pending == address(0)) revert LaunchHookErrors.NoPendingVault();
-        if (block.timestamp < pendingBuybackVaultEta) revert LaunchHookErrors.VaultChangeNotReady();
-        buybackVault = pending;
-        pendingBuybackVault = address(0);
-        pendingBuybackVaultEta = 0;
-        emit LaunchHookEvents.BuybackVaultSet(pending);
+        LaunchAdmin.executeBuybackVaultChange(_vaultLock);
     }
 
     /// @notice The owner withdraws a queued vault change before it takes effect.
     function cancelBuybackVaultChange() external {
-        if (msg.sender != deployOwner) revert LaunchHookErrors.NotAuthorizedToUnpause(); // owner-only
-        address pending = pendingBuybackVault;
-        if (pending == address(0)) revert LaunchHookErrors.NoPendingVault();
-        pendingBuybackVault = address(0);
-        pendingBuybackVaultEta = 0;
-        emit LaunchHookEvents.BuybackVaultChangeCancelled(pending);
+        LaunchAdmin.cancelBuybackVaultChange(_vaultLock, deployOwner);
     }
 
     function claimableBuyback(PoolId poolId) external view returns (uint256) {
@@ -1487,10 +1460,10 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     /// @notice Sweep the buyback bucket to the vault. Anyone may trigger it; the value goes only to
     ///         the protocol-set vault.
     function sweepBuyback(PoolId poolId) external {
-        address vault = buybackVault;
+        address vault = _vaultLock.vault;
         if (vault == address(0)) {
             // S3-3: a first vault queued behind the delay holds the escrow; the sweep waits for it.
-            if (pendingBuybackVault != address(0)) return;
+            if (_vaultLock.pending != address(0)) return;
             revert LaunchHookErrors.VaultNotSet();
         }
         uint256 amount = _settleBuybackSweep(poolId);
@@ -1640,11 +1613,8 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         pure
         returns (uint256)
     {
-        if (basePrice == 0) return BPS_DENOMINATOR - 1; // degenerate curve: maximally punitive, fail-safe
-        uint256 pTerminal = basePrice + slope * sellableSupply;
-        // k <= 1 (no climb) means there is no sniper edge to cancel; fall back to no punitive start.
-        if (pTerminal <= basePrice) return 0;
-        return (BPS_DENOMINATOR * (pTerminal - basePrice)) / pTerminal;
+        // Round 6 (EIP-170): runs in the linked LaunchMath.deriveSnipeStartBps, verbatim.
+        return LaunchMath.deriveSnipeStartBps(basePrice, slope, sellableSupply);
     }
 
     /// @dev Derivation of a linear curve (basePrice, slope) that raises `graduationTarget` quote over
@@ -1680,26 +1650,10 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         pure
         returns (uint256 basePrice, uint256 slope)
     {
-        uint256 S = _sellableSupply(curveSupply);
-        // Dust supply: no sellable range to solve over. Fail-safe (was a bare EVM div-by-zero panic).
-        if (S == 0) revert LaunchHookErrors.InvalidCurveParams();
-        uint256 targetScaled = uint256(graduationTarget) * BondingCurve.SCALE;
-        // slope term contributes ~90% of the raise: slope*S^2/2 == 9*targetScaled/10, floored.
-        slope = (2 * 9 * targetScaled) / (10 * S * S);
-        // Fail-safe: a zero slope is a FLAT curve. No price discovery, and _deriveSnipeStartBps then
-        // returns 0, silently disabling the anti-sniper fee for the whole launch. Reject the params at
-        // init rather than deploy a degenerate launch that can never be repriced (spec 3.1: no setter).
-        // F7 (round 4, option B, a pinned known limit): the floor binds when
-        // 18 * target * 1e36 < 10 * S^2, so the smallest priceable target is 10*S^2 / 1.8e37 quote-wei.
-        // At a 1,000,000-token supply (S = 6.5e23) that is about 234,723 whole units of a 6-decimal
-        // quote, above the 100,000 pool cap. Refused by name so a frontend can tell the creator to
-        // lower the supply, never a generic InvalidCurveParams.
-        if (slope == 0) revert LaunchHookErrors.CurveSlopeRoundsToZero();
-        // basePrice is the EXACT remainder, computed from the floored slope, NOT a fixed 10%. Grouped
-        // (slope*S*S)/2 identically to costToBuy's quad term so the two agree to the wei. slope is
-        // floored, so slope*S^2/2 <= 0.9*targetScaled: the subtraction never underflows and
-        // basePrice >= 0.1*targetScaled/S > 0, so invariant L2 (basePrice != 0) holds by construction.
-        basePrice = (targetScaled - (slope * S * S) / 2) / S;
+        // Round 6 (EIP-170): the derivation runs in the linked LaunchMath.deriveCurve, verbatim:
+        // S = sellable (InvalidCurveParams on 0); slope = 18*targetScaled/(10*S^2) floored
+        // (CurveSlopeRoundsToZero on 0); basePrice = (targetScaled - slope*S*S/2) / S, the exact remainder.
+        return LaunchMath.deriveCurve(curveSupply, graduationTarget);
     }
 
     /// @notice The portion of `curveSupply` the bonding curve is allowed to sell before graduation.
@@ -1742,18 +1696,13 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///      price) meaningful rather than self-confirming, and it is why `marginalPrice` was deleted
     ///      (ruling item 4) instead of being called here.
     function _curveTerminalSqrtPriceX96(Launch storage L, PoolKey calldata key) internal view returns (uint160) {
-        // ratioX36 = basePrice + slope * targetCursor, in SIGMA(1e36)-scaled quote-wei per token.
-        uint256 ratioX36 = L.basePrice + L.slope * uint256(L.targetCursor);
-        // ORIENTATION (was a flagged review point, now resolved): v4's sqrtPriceX96 always encodes
-        // amount1-per-amount0 in the pool's SORTED order. The curve ratio is quote-per-token, so it
-        // is the pool price only when the launch token is currency0; when the token is currency1 the
-        // pool price is its RECIPROCAL. Inverting in the 1e36 domain (before the sqrt) keeps the
-        // precision where it matters and confines Q64.96 to this one seam, per the operator ruling.
-        uint256 inner = (Currency.unwrap(key.currency0) == L.token)
-            ? (ratioX36 << 96) / BondingCurve.SCALE
-            : (BondingCurve.SCALE << 96) / ratioX36;
-        // sqrtPriceX96 = sqrt(price * 2^192). The shift is split so the intermediate stays < 2^256.
-        return uint160(BondingCurve.sqrt(inner << 96));
+        // Round 6 (EIP-170): the arithmetic below now runs in the linked LaunchMath, verbatim:
+        //   ratioX36 = basePrice + slope * targetCursor;
+        //   inner = token is currency0 ? (ratioX36 << 96) / SCALE : (SCALE << 96) / ratioX36;
+        //   sqrtPriceX96 = sqrt(inner << 96)  (the shift is split so the intermediate stays < 2^256).
+        return LaunchMath.curveTerminalSqrtPriceX96(
+            L.basePrice, L.slope, L.targetCursor, Currency.unwrap(key.currency0) == L.token
+        );
     }
 
     /// @notice GRADUATION SEAM (POL seed at the terminal price / invariant 5). The full-range
@@ -1910,17 +1859,10 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         PoolId id = key.toId();
         (uint160 p,, uint24 protocolFee, uint24 lpFee) = StateLibrary.getSlot0(poolManager, id);
         uint128 liq = StateLibrary.getLiquidity(poolManager, id);
-        bool z = params.zeroForOne;
-        uint160 bound = z
-            ? TickMath.getSqrtPriceAtTick(TickMath.minUsableTick(key.tickSpacing))
-            : TickMath.getSqrtPriceAtTick(TickMath.maxUsableTick(key.tickSpacing));
-        uint160 lim = params.sqrtPriceLimitX96;
-        uint160 target = z ? (lim > bound ? lim : bound) : (lim < bound ? lim : bound);
-        if (z ? target >= p : target <= p) return 0;
-        uint16 pf = z ? protocolFee.getZeroForOneFee() : protocolFee.getOneForZeroFee();
-        uint24 swapFee = pf == 0 ? lpFee : pf.calculateSwapFee(lpFee);
-        (, uint256 amtIn,, uint256 feeAmt) = SwapMath.computeSwapStep(p, target, liq, -int256(x), swapFee);
-        return amtIn + feeAmt;
+        // Round 6 (EIP-170): the tick-bound clamp and the SwapMath step run in the linked LaunchMath.
+        return LaunchMath.ammCapacity(
+            p, liq, protocolFee, lpFee, params.zeroForOne, params.sqrtPriceLimitX96, key.tickSpacing, x
+        );
     }
 
     function _graduatedFee(Launch storage L, PoolKey calldata key, SwapParams calldata params)
