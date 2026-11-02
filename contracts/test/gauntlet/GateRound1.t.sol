@@ -151,7 +151,10 @@ contract GateRound1Test is LaunchPoolBase {
         uint256 paid = q0 - quote.balanceOf(alice);
         assertEq(LaunchToken(launchToken).balanceOf(alice) - t0, 100 ether, "exact-out amount not delivered");
         assertGt(f, 0, "exact-out buy paid no fee");
-        assertApproxEqAbs(f, ((paid - f) * 100) / 10_000, 1, "exact-out buy fee != 1.00% of AMM input");
+        // round 3 (F6): 1.00% of the TOTAL paid, exact: f == ceil(ammIn / 99), so 100f in [paid, paid + 99)
+        assertEq(f, (paid - f + 98) / 99, "exact-out buy fee != ceil(AMM input / 99)");
+        assertGe(f * 100, paid, "exact-out buy under 1.00% of paid");
+        assertLt(f * 100, paid + 99, "exact-out buy over 1.00% of paid");
     }
 
     function test_R2_graduatedExactOutSell() public {
@@ -160,7 +163,10 @@ contract GateRound1Test is LaunchPoolBase {
         uint256 q0 = quote.balanceOf(bob);
         _swap(key, bob, !_buyDir(key, launchToken), int256(0.1 ether));
         assertEq(quote.balanceOf(bob) - q0, 0.1 ether, "exact-out sell did not deliver the asked quote");
-        assertApproxEqAbs(_booked(poolId) - b0, (0.1 ether * 100) / 10_000, 1, "exact-out sell fee off");
+        // round 3 (F6): 1.00% of the GROSS quote out, exact: f == ceil(out / 99)
+        uint256 fs = _booked(poolId) - b0;
+        assertEq(fs, (uint256(0.1 ether) + 98) / 99, "exact-out sell fee off");
+        assertGe(fs * 100, 0.1 ether + fs, "exact-out sell under 1.00% of gross");
     }
 
     function test_R2_crossingSwapChargedOnceAtCurveRate() public {
@@ -178,17 +184,20 @@ contract GateRound1Test is LaunchPoolBase {
         assertEq(target, hook.poolCap(), "target not bounded by the per-pool cap");
     }
 
-    function test_R3_poolCapRefusesCrossingDeposit() public {
-        // Read the cap BEFORE the prank: an argument expression is a call and would consume it.
+    // Round 3 (F1): the per-buy pool cap is GONE by finding, so the old "refuses a crossing deposit
+    // on an existing pool" property is reversed. Kept: a lowered pool cap bounds every NEW target, so
+    // no pool can ever escrow past the cap it registered under.
+    function test_R3_poolCapBindsNewTargetNotExistingPool() public {
         uint256 g = hook.globalCap();
         vm.prank(pauseGuardian);
         hook.setTvlCaps(5 ether, g);
         _swap(key, alice, _buyDir(key, launchToken), -int256(4 ether)); // 3.92 escrowed
-        vm.expectRevert();
-        this.extSwap(key, alice, _buyDir(key, launchToken), -int256(2 ether)); // would reach 5.88
+        this.extSwap(key, alice, _buyDir(key, launchToken), -int256(2 ether)); // 5.88: existing pool clears
         (uint256 raised,) = hook.progressOf(poolId);
-        assertLe(raised, 5 ether);
-        // sells still exit under the cap
+        assertGt(raised, 5 ether, "existing pool held to a cap lowered after it registered");
+        (, PoolId id2,) = _launch(_params(uint96(TARGET)));
+        (, uint256 t2) = hook.progressOf(id2);
+        assertEq(t2, 5 ether, "new target not bounded by the lowered pool cap");
         _swap(key, alice, !_buyDir(key, launchToken), -int256(LaunchToken(launchToken).balanceOf(alice) / 2));
     }
 

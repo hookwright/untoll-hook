@@ -101,4 +101,10 @@ library LaunchHookEvents {
     event CrewSwept(PoolId indexed poolId, address indexed escrow, address indexed to, uint256 amount);
     event BuybackVaultSet(address indexed vault);
     event BuybackSwept(PoolId indexed poolId, address indexed vault, uint256 amount);
+    // --- gate round 3 (2026-11-02) ---
+    /// @notice The caps the guardian set hold as written until `expiry`; after it a cap below the
+    ///         default reads as the default again (a raised cap stays raised).
+    event TvlCapsExpiry(uint64 expiry);
+    event BuybackVaultChangeQueued(address indexed current, address indexed pending, uint64 eta);
+    event BuybackVaultChangeCancelled(address indexed pending);
 }

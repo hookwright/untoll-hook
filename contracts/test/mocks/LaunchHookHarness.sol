@@ -138,6 +138,31 @@ contract LaunchHookHarness is LaunchHook {
         polWei = a.polAccrued;
     }
 
+    /// @notice The raw ACC_PRECISION-scaled bucket ledger, for the gate round 3 money-path
+    ///         invariants (locked split exactness, sweeps never above accrual). Read-only.
+    function exposed_bucketsScaled(PoolId poolId)
+        external
+        view
+        returns (
+            uint256 protocol,
+            uint256 creator,
+            uint256 crew,
+            uint256 buyback,
+            uint256 reward,
+            uint256 crewSwept,
+            uint256 buybackSwept
+        )
+    {
+        BucketAccrual storage a = _accrual[poolId];
+        return (
+            a.treasuryAccrued, a.creatorAccrued, a.crewAccrued, a.sinkAccrued, a.rewardPoolAccrued, a.crewSwept, a.sinkSwept
+        );
+    }
+
+    function exposed_accPrecision() external pure returns (uint256) {
+        return ACC_PRECISION;
+    }
+
     function exposed_bucketBps(PoolId poolId) external view returns (uint16[4] memory) {
         return _launch[poolId].bucketBps;
     }

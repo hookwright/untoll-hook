@@ -61,4 +61,8 @@ library LaunchHookErrors {
     error CapAboveHardLimit(); // a cap setter tried to exceed the hard ceiling constant
     error NotCrewKey(); // only the pool's registered crew key may sweep or rotate the crew bucket
     error VaultNotSet(); // the buyback vault has not been set by the protocol
+    // --- gate round 3 (2026-11-02) ---
+    error QuoteDecimalsUnsupported(); // a quote currency whose decimals() is unreadable or above 18
+    error NoPendingVault(); // no buyback vault change is queued
+    error VaultChangeNotReady(); // the 48-hour buyback vault delay has not elapsed
 }

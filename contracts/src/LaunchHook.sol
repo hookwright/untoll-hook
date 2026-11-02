@@ -245,30 +245,70 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     uint16 public constant BUYBACK_BPS = 1500; // bucket [3], UNTOLL buyback
 
     // ========================================================================================
-    // TVL CAPS on escrowed quote (gate round 1). Settable by the pause guardian, bounded above by
-    // hard constants. Raw units of the quote currency; the global cap is tracked per quote currency.
-    // PROPOSED values for an 18-decimal quote; the node has not signed them.
+    // TVL CAPS on escrowed quote (gate round 1, reworked gate round 3). Settable by the pause
+    // guardian, bounded above by hard constants. All cap values are in 18-decimal units: every quote
+    // amount is normalised to 18 decimals (amount * 10**(18 - decimals)) before it is compared, so a
+    // 6-decimal quote is capped at the same whole-unit number as an 18-decimal one. Normalising
+    // DECIMALS is not normalising VALUE: one cap number binds 1 ETH and 1 USDC alike.
+    // PROPOSED values; the node has not signed them.
+    //
+    // Gate round 3 (seat 2 F1, F2, F3), what the guardian lever can and cannot reach:
+    //   - poolCap bounds a launch's graduation target AT REGISTRATION. There is no per-buy pool cap:
+    //     a pool can never escrow more than its own target, so a per-buy check only ever served to
+    //     strand an existing pool below graduation.
+    //   - globalCap bounds the normalised sum of bonding escrow across every quote, per buy. Each
+    //     pool snapshots the effective global cap at registration and is checked against the
+    //     HIGHER of that snapshot and the cap in force now, so lowering the cap binds new launches
+    //     only and can never block a buy on an existing pool. A lowered global cap is floored at
+    //     the escrow already held.
+    //   - every lowered cap expires 7 days after it is set (the pause bound, M4). After expiry a
+    //     cap below the default reads as the default; a raised cap stays raised.
+    //   - the caps are effective-value VIEWS over storage whose zero value means "default", so an
+    //     EIP-1167 clone that never ran the constructor reads the defaults (F2).
     // ========================================================================================
 
     uint256 public constant MAX_POOL_CAP = 1_000_000 ether;
     uint256 public constant MAX_GLOBAL_CAP = 10_000_000 ether;
     uint256 public constant DEFAULT_POOL_CAP = 100_000 ether;
     uint256 public constant DEFAULT_GLOBAL_CAP = 500_000 ether;
+    /// @notice How long a guardian-set cap holds as written: the pause bound (M4).
+    uint64 public constant CAP_LOWER_WINDOW = 7 days;
 
-    /// @notice Per-pool escrow ceiling. A launch's graduation target is bounded by it at registration.
-    uint256 public poolCap;
-    /// @notice Ceiling on the sum of bonding escrow across all pools sharing one quote currency.
-    uint256 public globalCap;
-    /// @notice Live bonding escrow per quote currency (quoteRaised summed over pools still bonding).
+    /// @dev The values the guardian last wrote. Zero (a clone, or never set) reads as the default.
+    uint256 internal _poolCapSet;
+    uint256 internal _globalCapSet;
+    /// @notice The instant the guardian-set caps stop binding below the defaults.
+    uint64 public capsExpiry;
+
+    /// @notice Live bonding escrow per quote currency, in that currency's RAW units (quoteRaised
+    ///         summed over pools still bonding).
     mapping(address => uint256) public escrowedByQuote;
+    /// @notice Live bonding escrow across every quote currency, normalised to 18 decimals. This is
+    ///         the number the global cap binds.
+    uint256 public escrowedTotal;
 
-    // --- crew stream + buyback vault (gate round 1) ---
+    /// @dev Per-pool cap state, one slot: the quote's decimals (read once at registration) and the
+    ///      effective global cap the pool registered under.
+    struct PoolCapState {
+        uint8 quoteDecimals;
+        uint248 globalCapAtLaunch;
+    }
+
+    mapping(PoolId => PoolCapState) internal _capState;
+
+    // --- crew stream + buyback vault (gate round 1, timelocked gate round 3) ---
 
     /// @notice The key allowed to sweep a pool's crew bucket. Set first by the protocol (deployOwner),
     ///         rotated afterwards only by the current key.
     mapping(PoolId => address) public crewKeyOf;
-    /// @notice Where the buyback bucket is swept. Protocol-set (deployOwner).
+    /// @notice Where the buyback bucket is swept. The first set is the deploy wiring and is
+    ///         immediate; every later change is queued behind BUYBACK_VAULT_DELAY (seat 2 F4).
     address public buybackVault;
+    /// @notice A queued vault change and the earliest instant it can take effect.
+    address public pendingBuybackVault;
+    uint64 public pendingBuybackVaultEta;
+    /// @notice The delay on any buyback vault change after the first: 48 hours.
+    uint64 public constant BUYBACK_VAULT_DELAY = 48 hours;
 
     /// @param _poolManager the v4 PoolManager (chain-agnostic; Robinhood Chain target at deploy)
     /// @param _treasury bucket-1 recipient
@@ -305,8 +345,8 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         treasury = _treasury;
         pauseGuardian = _pauseGuardian;
         deployOwner = _deployOwner; // wires factory + hookToken; no land-grab window (M3)
-        poolCap = DEFAULT_POOL_CAP;
-        globalCap = DEFAULT_GLOBAL_CAP;
+        // No cap writes here: the caps are views whose unset storage reads as the defaults, so the
+        // singleton and every clone (which never runs this constructor) start identical (F2).
     }
 
     /// @notice Wire a freshly-created CLONE to the factory that created it. Callable exactly once,
@@ -428,9 +468,13 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         L.quoteCurrency =
             Currency.unwrap(key.currency0) == token ? Currency.unwrap(key.currency1) : Currency.unwrap(key.currency0);
         // PER-POOL CAP: a pool can never escrow more than its graduation target, so the target is
-        // bounded by poolCap here and the curve is solved over the bounded target.
-        uint96 target = params.graduationTarget > poolCap ? uint96(poolCap) : params.graduationTarget;
+        // bounded by poolCap here, in 18-decimal units (F3), and the curve is solved over the
+        // bounded target. This is the ONLY place the per-pool cap binds (F1).
+        uint8 qDec = _quoteDecimals(L.quoteCurrency);
+        uint256 pCap = poolCap() / (10 ** (18 - uint256(qDec))); // the cap in the quote's raw units
+        uint96 target = uint256(params.graduationTarget) > pCap ? uint96(pCap) : params.graduationTarget;
         L.graduationTarget = target;
+        _capState[poolId] = PoolCapState({quoteDecimals: qDec, globalCapAtLaunch: uint248(globalCap())});
         L.tradeFeeBps = CURVE_FEE_BPS;
         L.snipeWindow = params.snipeWindow;
         L.perWalletCapBps = params.perWalletCapBps;
@@ -626,11 +670,11 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
                 cp.fillWithCrossing(L.tokensSold, L.targetCursor, netQuoteIn);
 
             // Effects: advance the cursor on the NET quote actually consumed by the curve.
-            // TVL CAPS: refuse the deposit that would cross either ceiling. Sells are never capped.
-            if (uint256(L.quoteRaised) + quoteSpent > poolCap) revert LaunchHookErrors.TvlCapExceeded();
-            uint256 escrowed = escrowedByQuote[L.quoteCurrency] + quoteSpent;
-            if (escrowed > globalCap) revert LaunchHookErrors.TvlCapExceeded();
-            escrowedByQuote[L.quoteCurrency] = escrowed;
+            // GLOBAL TVL CAP: refuse the deposit that would push the normalised escrow over the
+            // higher of the cap this pool registered under and the cap in force now, so a lowered
+            // cap never blocks an existing pool (F1). Sells are never capped. No per-buy pool cap:
+            // the target was bounded at registration and the curve never fills past it.
+            _chargeGlobalCap(poolId, L.quoteCurrency, quoteSpent);
 
             L.tokensSold += uint128(tokensOut);
             L.quoteRaised += uint96(quoteSpent);
@@ -719,6 +763,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             L.tokensSold -= uint128(tokensIn);
             L.quoteRaised -= uint96(grossRefund); // full gross leaves escrow; fee is retained/split
             escrowedByQuote[L.quoteCurrency] -= grossRefund;
+            escrowedTotal -= _norm(grossRefund, _capState[poolId].quoteDecimals);
 
             // Punitive-to-POL applies on sells inside the window too (symmetry, spec 1.6).
             uint256 punitive = _punitivePortion(L, grossRefund, feeBps);
@@ -784,6 +829,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         L.phase = Phase.Graduating;
         // The raise becomes POL at the flip: it is no longer bonding escrow under the caps.
         escrowedByQuote[L.quoteCurrency] -= L.quoteRaised;
+        escrowedTotal -= _norm(L.quoteRaised, _capState[poolId].quoteDecimals);
 
         // POL is funded from the escrowed quote PLUS the anti-sniper punitive tax (spec 1.6: the
         // tax deepens POL, not the team) PLUS the remaining unsold curve inventory as the token side.
@@ -950,7 +996,10 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
                     bool quoteIs0 = Currency.unwrap(key.currency0) == L.quoteCurrency;
                     int128 q = quoteIs0 ? delta.amount0() : delta.amount1();
                     uint256 quoteAbs = q < 0 ? uint256(uint128(-q)) : uint256(uint128(q));
-                    uint256 f = (quoteAbs * GRADUATED_FEE_BPS) / BPS_DENOMINATOR;
+                    // exact-input sell: quoteAbs is the GROSS quote out, fee is 1.00% of it.
+                    // exact-output buy: quoteAbs is the AMM input, and the swapper pays it PLUS the
+                    // fee, so the fee is grossed up to exactly 1.00% of the total paid (F6).
+                    uint256 f = buy ? _grossUpFee(quoteAbs) : (quoteAbs * GRADUATED_FEE_BPS) / BPS_DENOMINATOR;
                     if (f > 0) {
                         Currency.wrap(L.quoteCurrency).take(poolManager, address(this), f, true);
                         afterFee = int128(uint128(f));
@@ -1190,14 +1239,68 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         return b[0] == PROTOCOL_BPS && b[1] == CREATOR_BPS && b[2] == CREW_BPS && b[3] == BUYBACK_BPS;
     }
 
-    /// @notice Guardian sets the caps, never above the hard ceilings. Lowering a cap only refuses
-    ///         new bonding deposits; it never blocks a sell, a claim or a sweep.
+    /// @notice Guardian sets the caps, never above the hard ceilings (18-decimal units).
+    ///         A lowered cap binds NEW launches only (an existing pool is checked against the cap it
+    ///         registered under), the global cap is floored at the escrow already held, and the
+    ///         written values bind below the defaults for CAP_LOWER_WINDOW only (F1). It never blocks
+    ///         a sell, a claim, a sweep, or a buy on an existing pool.
     function setTvlCaps(uint256 newPoolCap, uint256 newGlobalCap) external {
         if (msg.sender != pauseGuardian) revert LaunchHookErrors.NotAuthorizedToUnpause();
         if (newPoolCap > MAX_POOL_CAP || newGlobalCap > MAX_GLOBAL_CAP) revert LaunchHookErrors.CapAboveHardLimit();
-        poolCap = newPoolCap;
-        globalCap = newGlobalCap;
+        uint256 floor_ = escrowedTotal;
+        if (newGlobalCap < floor_) newGlobalCap = floor_;
+        _poolCapSet = newPoolCap;
+        _globalCapSet = newGlobalCap;
+        uint64 expiry = uint64(block.timestamp) + CAP_LOWER_WINDOW;
+        capsExpiry = expiry;
         emit LaunchHookEvents.TvlCapsSet(newPoolCap, newGlobalCap);
+        emit LaunchHookEvents.TvlCapsExpiry(expiry);
+    }
+
+    /// @notice The effective per-pool cap (18-decimal units), bounding a graduation target at launch.
+    function poolCap() public view returns (uint256) {
+        return _effectiveCap(_poolCapSet, DEFAULT_POOL_CAP);
+    }
+
+    /// @notice The effective global cap (18-decimal units) on the normalised sum of bonding escrow.
+    function globalCap() public view returns (uint256) {
+        return _effectiveCap(_globalCapSet, DEFAULT_GLOBAL_CAP);
+    }
+
+    /// @dev Inside the window the written value holds. Outside it a value under the default reads as
+    ///      the default, so a lowered cap can never outlive the pause bound and a clone (storage 0,
+    ///      expiry 0) reads the default.
+    function _effectiveCap(uint256 set, uint256 dflt) internal view returns (uint256) {
+        if (block.timestamp < capsExpiry) return set;
+        return set > dflt ? set : dflt;
+    }
+
+    /// @dev Book a bonding deposit against the global cap (see the TVL CAPS block for the rule).
+    function _chargeGlobalCap(PoolId poolId, address quoteCurrency, uint256 quoteSpent) internal {
+        PoolCapState memory cs = _capState[poolId];
+        uint256 total = escrowedTotal + _norm(quoteSpent, cs.quoteDecimals);
+        uint256 gNow = globalCap();
+        uint256 ceiling = gNow > cs.globalCapAtLaunch ? gNow : uint256(cs.globalCapAtLaunch);
+        if (total > ceiling) revert LaunchHookErrors.TvlCapExceeded();
+        escrowedTotal = total;
+        escrowedByQuote[quoteCurrency] += quoteSpent;
+    }
+
+    /// @dev amount in a quote's raw units, normalised to 18 decimals. Exact: decimals <= 18 is
+    ///      enforced at registration, so this is a multiplication and never rounds.
+    function _norm(uint256 amount, uint8 dec) internal pure returns (uint256) {
+        return amount * 10 ** (18 - uint256(dec));
+    }
+
+    /// @dev The quote's decimals: 18 for native, else decimals(). Fail closed: a quote whose
+    ///      decimals() reverts, returns short data, or exceeds 18 cannot launch (F3).
+    function _quoteDecimals(address q) internal view returns (uint8) {
+        if (q == address(0)) return 18;
+        (bool ok, bytes memory ret) = q.staticcall(abi.encodeWithSignature("decimals()"));
+        if (!ok || ret.length < 32) revert LaunchHookErrors.QuoteDecimalsUnsupported();
+        uint256 d = abi.decode(ret, (uint256));
+        if (d > 18) revert LaunchHookErrors.QuoteDecimalsUnsupported();
+        return uint8(d);
     }
 
     /// @notice The crew escrow identity for a pool: a deterministic address derived from the PoolId.
@@ -1233,12 +1336,45 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         emit LaunchHookEvents.CrewSwept(poolId, crewEscrowOf(poolId), to, amount);
     }
 
-    /// @notice Protocol sets the buyback vault.
+    /// @notice Protocol sets the buyback vault. The FIRST set is the deploy wiring and takes effect
+    ///         at once (nothing can be swept before it: sweepBuyback reverts VaultNotSet). Every
+    ///         later call only QUEUES the change behind BUYBACK_VAULT_DELAY (48 hours), during which
+    ///         every sweep still pays the current vault and the change is public on-chain (F4).
     function setBuybackVault(address vault) external {
         if (msg.sender != deployOwner) revert LaunchHookErrors.NotAuthorizedToUnpause(); // owner-only
         if (vault == address(0)) revert LaunchHookErrors.ZeroAddress();
-        buybackVault = vault;
-        emit LaunchHookEvents.BuybackVaultSet(vault);
+        address current = buybackVault;
+        if (current == address(0)) {
+            buybackVault = vault;
+            emit LaunchHookEvents.BuybackVaultSet(vault);
+            return;
+        }
+        uint64 eta = uint64(block.timestamp) + BUYBACK_VAULT_DELAY;
+        pendingBuybackVault = vault;
+        pendingBuybackVaultEta = eta;
+        emit LaunchHookEvents.BuybackVaultChangeQueued(current, vault, eta);
+    }
+
+    /// @notice Apply a queued vault change once its delay has elapsed. Anyone may call it: the
+    ///         48-hour window, not the caller, is the protection, and the owner can cancel inside it.
+    function executeBuybackVaultChange() external {
+        address pending = pendingBuybackVault;
+        if (pending == address(0)) revert LaunchHookErrors.NoPendingVault();
+        if (block.timestamp < pendingBuybackVaultEta) revert LaunchHookErrors.VaultChangeNotReady();
+        buybackVault = pending;
+        pendingBuybackVault = address(0);
+        pendingBuybackVaultEta = 0;
+        emit LaunchHookEvents.BuybackVaultSet(pending);
+    }
+
+    /// @notice The owner withdraws a queued vault change before it takes effect.
+    function cancelBuybackVaultChange() external {
+        if (msg.sender != deployOwner) revert LaunchHookErrors.NotAuthorizedToUnpause(); // owner-only
+        address pending = pendingBuybackVault;
+        if (pending == address(0)) revert LaunchHookErrors.NoPendingVault();
+        pendingBuybackVault = address(0);
+        pendingBuybackVaultEta = 0;
+        emit LaunchHookEvents.BuybackVaultChangeCancelled(pending);
     }
 
     function claimableBuyback(PoolId poolId) external view returns (uint256) {
@@ -1652,8 +1788,18 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             return (uint256(-params.amountSpecified) * GRADUATED_FEE_BPS) / BPS_DENOMINATOR;
         }
         if (params.amountSpecified > 0 && !buy) {
-            return (uint256(params.amountSpecified) * GRADUATED_FEE_BPS) / BPS_DENOMINATOR;
+            // exact-output sell: the swapper receives the specified amount NET, so the fee is
+            // grossed up to exactly 1.00% of the gross the AMM pays out (F6).
+            return _grossUpFee(uint256(params.amountSpecified));
         }
         return 0;
+    }
+
+    /// @dev The fee f such that f is 1.00% of (net + f): f = net * 100 / 9900, rounded UP, so the
+    ///      rate on the gross is never under 1.00% and a nonzero exact-output trade never pays zero.
+    ///      The round-up adds under 1 wei of fee.
+    function _grossUpFee(uint256 net) internal pure returns (uint256) {
+        uint256 d = BPS_DENOMINATOR - GRADUATED_FEE_BPS;
+        return (net * GRADUATED_FEE_BPS + d - 1) / d;
     }
 }
