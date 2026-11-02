@@ -725,7 +725,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
                 // S3-1: the overflow (`refund`) now prices on the AMM the flip just seeded. Charge
                 // the graduated rate on the part of it that will fill, nothing on the rest, and pin
                 // the exact AMM leg so _afterSwap refuses any fill that differs from the charge.
-                (uint256 g, uint256 ammSpec) = _crossingOverflowFee(key, params, refund);
+                (uint256 g, uint256 ammSpec) = GraduationLib.crossingOverflowFee(poolManager, key, params, refund);
                 if (g > 0) {
                     quoteCur.take(poolManager, address(this), g, true);
                     consumedQuote += g;
@@ -883,55 +883,9 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         if (L.phase == Phase.Graduating) revert LaunchHookErrors.ReentrantDuringFlip();
 
         if (L.phase == Phase.Graduated) {
-            if (_splitLock()) revert LaunchHookErrors.ReentrantSteadyState();
-            _setSplitLock(true);
-            // The fee was already COLLECTED as claims in _beforeSwap; read the exact collected
-            // amount off the transient carrier and clear it, so the split can never accrue a wei
-            // the hook did not take. Zero on the graduation-crossing swap (it entered in Bonding).
-            uint256 fee = _gradFee();
-            _setGradFee(0);
-            int128 afterFee;
-            uint256 cs = _crossSpec();
-            if (cs != 0) {
-                // S3-1: the swap that crossed graduation. Its overflow leg must have filled exactly
-                // what beforeSwap charged for, else the graduated fee would sit on quote that never
-                // moved, or quote would move without its fee. Fail closed.
-                _setCrossSpec(0);
-                int128 cq = Currency.unwrap(key.currency0) == L.quoteCurrency ? delta.amount0() : delta.amount1();
-                uint256 cmoved = cq < 0 ? uint256(uint128(-cq)) : uint256(uint128(cq));
-                if (cmoved != cs - 1) revert LaunchHookErrors.GraduatedPartialFill();
-            }
-            if (_gradSwap()) {
-                _setGradSwap(false);
-                // After-side cases, charged on the UNSPECIFIED currency, which is the quote:
-                // exact-input sell (quote out) and exact-output buy (quote in).
-                bool exactIn = params.amountSpecified < 0;
-                bool buy = _isBuy(L, key, params);
-                if (exactIn == buy && fee > 0) {
-                    // Round 4: the before-side fee was sized on the SPECIFIED amount. If the AMM hit
-                    // the price limit and filled less, that fee would exceed 1.00% of the quote that
-                    // actually moved (measured: 29,785 fee on a 29,788 gross). A before-side swap must
-                    // fill in full, so the raw AMM quote leg equals specified -/+ fee exactly.
-                    int128 rq = Currency.unwrap(key.currency0) == L.quoteCurrency ? delta.amount0() : delta.amount1();
-                    uint256 moved = rq < 0 ? uint256(uint128(-rq)) : uint256(uint128(rq));
-                    uint256 spec = exactIn ? uint256(-params.amountSpecified) - fee : uint256(params.amountSpecified) + fee;
-                    if (moved != spec) revert LaunchHookErrors.GraduatedPartialFill();
-                }
-                if (exactIn != buy) {
-                    bool quoteIs0 = Currency.unwrap(key.currency0) == L.quoteCurrency;
-                    int128 q = quoteIs0 ? delta.amount0() : delta.amount1();
-                    uint256 quoteAbs = q < 0 ? uint256(uint128(-q)) : uint256(uint128(q));
-                    // exact-input sell: quoteAbs is the GROSS quote out, fee is 1.00% of it.
-                    // exact-output buy: quoteAbs is the AMM input, and the swapper pays it PLUS the
-                    // fee, so the fee is grossed up to exactly 1.00% of the total paid (F6).
-                    uint256 f = buy ? _grossUpFee(quoteAbs) : (quoteAbs * GRADUATED_FEE_BPS) / BPS_DENOMINATOR;
-                    if (f > 0) {
-                        Currency.wrap(L.quoteCurrency).take(poolManager, address(this), f, true);
-                        afterFee = int128(uint128(f));
-                        fee += f;
-                    }
-                }
-            }
+            // Round 6c (EIP-170): lock, fee read, fill checks and the after-side take run in the
+            // linked GraduationLib by DELEGATECALL, same order, same storage, same selectors.
+            (uint256 fee, int128 afterFee) = GraduationLib.graduatedAfterSwap(poolManager, L, key, params, delta);
             _accrueLockedSplit(poolId, fee, L.bucketBps); // accrual only, no transfer out (inv.15)
             _setSplitLock(false);
             return (this.afterSwap.selector, afterFee);
@@ -1561,31 +1515,8 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///      limit, the fee is 1.00% of x (the ordinary exact-input rule). Otherwise the AMM takes
     ///      exactly its capacity c to the limit, the fee is grossed up on c only, and the unfilled
     ///      remainder never leaves the swapper. A capacity misread fails closed in _afterSwap.
-    function _crossingOverflowFee(PoolKey calldata key, SwapParams calldata params, uint256 x)
-        internal
-        view
-        returns (uint256 g, uint256 ammSpec)
-    {
-        if (x == 0) return (0, 0);
-        uint256 gFull = (x * GRADUATED_FEE_BPS) / BPS_DENOMINATOR;
-        uint256 cap = _ammCapacity(key, params, x);
-        if (x - gFull <= cap) return (gFull, x - gFull);
-        g = cap == 0 ? 0 : _grossUpFee(cap);
-        return (g, cap);
-    }
-
-    /// @dev Quote the freshly seeded full-range POL position takes, exact-input, from the current
-    ///      price to the swapper's limit (clamped to the usable tick bound), at the pool's own swap
-    ///      fee. One SwapMath step: liquidity is constant across a full-range position.
-    function _ammCapacity(PoolKey calldata key, SwapParams calldata params, uint256 x) internal view returns (uint256) {
-        PoolId id = key.toId();
-        (uint160 p,, uint24 protocolFee, uint24 lpFee) = StateLibrary.getSlot0(poolManager, id);
-        uint128 liq = StateLibrary.getLiquidity(poolManager, id);
-        // Round 6 (EIP-170): the tick-bound clamp and the SwapMath step run in the linked LaunchMath.
-        return LaunchMath.ammCapacity(
-            p, liq, protocolFee, lpFee, params.zeroForOne, params.sqrtPriceLimitX96, key.tickSpacing, x
-        );
-    }
+    // _crossingOverflowFee and _ammCapacity moved to GraduationLib.crossingOverflowFee (round 6c,
+    // EIP-170), same math, same reads; the S3-1 notes above describe it.
 
     function _graduatedFee(Launch storage L, PoolKey calldata key, SwapParams calldata params)
         internal
