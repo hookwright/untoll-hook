@@ -54,6 +54,12 @@ contract MoneyHandler is CommonBase, StdCheats, StdUtils {
     uint256 public ghost_buybackSweeps;
     uint256 public ghost_capSets;
 
+    bytes4 internal constant PRICE_LIMIT_ALREADY_EXCEEDED = 0x7c9c6e8f; // PriceLimitAlreadyExceeded(uint160,uint160)
+    bytes4 internal constant ERC20_INSUFFICIENT_BALANCE = 0xe450d38c; // ERC20InsufficientBalance(address,uint256,uint256)
+
+    event FeeOff(uint256 pool, uint256 path, int256 amt, uint256 fee, uint256 gross);
+    event OffAllowlist(uint256 pool, bool isBuy, int256 amt, bytes reason);
+
     constructor(
         LaunchHookHarness h,
         PoolSwapTest r,
@@ -129,7 +135,7 @@ contract MoneyHandler is CommonBase, StdCheats, StdUtils {
         if (isBuy) {
             _swap(i, actor, true, int256(bound(amt, 1, 5_000 ether)), 1);
         } else {
-            if (LaunchToken(toks[i]).balanceOf(actor) == 0) return;
+            if (LaunchToken(toks[i]).balanceOf(actor) == 0) return _swap(i, actor, true, -int256(_unit(i)), 0);
             _swap(i, actor, false, int256(bound(amt, 1, _unit(i) / 2)), 3);
         }
     }
@@ -139,7 +145,7 @@ contract MoneyHandler is CommonBase, StdCheats, StdUtils {
         if (!_graduated(i)) i = 0;
         address actor = actors[bound(a, 0, 2)];
         uint256 bal = LaunchToken(toks[i]).balanceOf(actor);
-        if (bal < 2) return;
+        if (bal < 2) return _swap(i, actor, true, -int256(_unit(i)), 0);
         _swap(i, actor, false, -int256(bound(frac, 1, bal / 2)), 2);
     }
 
@@ -161,18 +167,39 @@ contract MoneyHandler is CommonBase, StdCheats, StdUtils {
             uint256 q1 = quotes[i].balanceOf(actor);
             uint256 gross = isBuy ? q0 - q1 : (q1 - q0) + fee;
             // exactly 1.00% of the gross quote, within one wei of fee, on every graduated path
-            if (fee * 100 + 99 < gross || fee * 100 > gross + 99) ghost_gradFeeOff++;
-            // exact-output never rounds under 1.00%
-            if (amt > 0 && fee * 100 < gross) ghost_gradFeeOff++;
-            ghost_gradSwaps++;
             uint256 pth = amt < 0 ? (isBuy ? 0 : 2) : (isBuy ? 1 : 3);
+            bool off = fee * 100 + 99 < gross || fee * 100 > gross + 99;
+            // exact-output never rounds under 1.00%
+            if (amt > 0 && fee * 100 < gross) off = true;
+            if (off) {
+                ghost_gradFeeOff++;
+                emit FeeOff(i, pth, amt, fee, gross);
+            }
+            ghost_gradSwaps++;
             ghost_gradPath[pth]++;
         } catch (bytes memory reason) {
             bytes4 sel = _inner(reason);
             if (sel == LaunchHookErrors.TvlCapExceeded.selector) ghost_capBlockedExisting++;
-            else if (sel != LaunchHookErrors.InvalidCurveParams.selector) ghost_unexpectedRevert++;
+            // GraduatedPartialFill: an expected refusal. The round 4 rule: a graduated swap whose
+            // fee is taken up front (exact-input buy, exact-output sell) must fill in full, or the
+            // fee would exceed 1.00% of the quote that moved.
+            // PriceLimitAlreadyExceeded (v4-core Pool): an expected refusal. Exact-output buys may
+            // walk a small graduated pool (pool 2, 1,000-token supply) to MAX_SQRT_PRICE - 1, and
+            // a later buy with that same limit is refused by the core, not the hook.
+            // ERC20InsufficientBalance on path 3 only: an exact-output sell names the quote OUT,
+            // so the handler cannot pre-size the token IN; the router's transferFrom refuses an
+            // actor who holds too few tokens. Scoped to path 3 so an underfunded settle anywhere
+            // else still counts.
+            else if (
+                sel != LaunchHookErrors.InvalidCurveParams.selector
+                    && sel != LaunchHookErrors.GraduatedPartialFill.selector
+                    && sel != PRICE_LIMIT_ALREADY_EXCEEDED
+                    && !(path == 3 && sel == ERC20_INSUFFICIENT_BALANCE)
+            ) {
+                ghost_unexpectedRevert++;
+                emit OffAllowlist(i, isBuy, amt, reason);
+            }
         }
-        path;
     }
 
     // ---------------------------------------------------------------- sweeps, vault, caps, time
@@ -293,6 +320,22 @@ contract MoneyPathsInvariant is LaunchPoolBase {
         mh.graduate(0, 0); // pool 0 starts graduated so the graduated paths are live from call one
         require(hook.phaseOf(PoolIdLibrary.toId(mk[0])) == ILaunchHook.Phase.Graduated, "setup: no flip");
         targetContract(address(mh));
+        // Round 4: target the actions only. The public ghost and config getters were fuzz targets
+        // too, which diluted a 64-call run enough that one in a few hundred ran no graduated swap
+        // and tripped the vacuity guard in afterInvariant.
+        bytes4[] memory sel = new bytes4[](11);
+        sel[0] = MoneyHandler.buy.selector;
+        sel[1] = MoneyHandler.graduate.selector;
+        sel[2] = MoneyHandler.sell.selector;
+        sel[3] = MoneyHandler.gradExactOut.selector;
+        sel[4] = MoneyHandler.gradExactInSell.selector;
+        sel[5] = MoneyHandler.sweepCrew.selector;
+        sel[6] = MoneyHandler.sweepBuyback.selector;
+        sel[7] = MoneyHandler.queueVault.selector;
+        sel[8] = MoneyHandler.executeVault.selector;
+        sel[9] = MoneyHandler.setCaps.selector;
+        sel[10] = MoneyHandler.warp.selector;
+        targetSelector(FuzzSelector({addr: address(mh), selectors: sel}));
     }
 
     function invariant_lockedSplitExact() public view {

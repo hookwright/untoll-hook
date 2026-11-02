@@ -992,6 +992,16 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
                 // exact-input sell (quote out) and exact-output buy (quote in).
                 bool exactIn = params.amountSpecified < 0;
                 bool buy = _isBuy(L, key, params);
+                if (exactIn == buy && fee > 0) {
+                    // Round 4: the before-side fee was sized on the SPECIFIED amount. If the AMM hit
+                    // the price limit and filled less, that fee would exceed 1.00% of the quote that
+                    // actually moved (measured: 29,785 fee on a 29,788 gross). A before-side swap must
+                    // fill in full, so the raw AMM quote leg equals specified -/+ fee exactly.
+                    int128 rq = Currency.unwrap(key.currency0) == L.quoteCurrency ? delta.amount0() : delta.amount1();
+                    uint256 moved = rq < 0 ? uint256(uint128(-rq)) : uint256(uint128(rq));
+                    uint256 spec = exactIn ? uint256(-params.amountSpecified) - fee : uint256(params.amountSpecified) + fee;
+                    if (moved != spec) revert LaunchHookErrors.GraduatedPartialFill();
+                }
                 if (exactIn != buy) {
                     bool quoteIs0 = Currency.unwrap(key.currency0) == L.quoteCurrency;
                     int128 q = quoteIs0 ? delta.amount0() : delta.amount1();
@@ -1583,7 +1593,12 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         // Fail-safe: a zero slope is a FLAT curve. No price discovery, and _deriveSnipeStartBps then
         // returns 0, silently disabling the anti-sniper fee for the whole launch. Reject the params at
         // init rather than deploy a degenerate launch that can never be repriced (spec 3.1: no setter).
-        if (slope == 0) revert LaunchHookErrors.InvalidCurveParams();
+        // F7 (round 4, option B, a pinned known limit): the floor binds when
+        // 18 * target * 1e36 < 10 * S^2, so the smallest priceable target is 10*S^2 / 1.8e37 quote-wei.
+        // At a 1,000,000-token supply (S = 6.5e23) that is about 234,723 whole units of a 6-decimal
+        // quote, above the 100,000 pool cap. Refused by name so a frontend can tell the creator to
+        // lower the supply, never a generic InvalidCurveParams.
+        if (slope == 0) revert LaunchHookErrors.CurveSlopeRoundsToZero();
         // basePrice is the EXACT remainder, computed from the floored slope, NOT a fixed 10%. Grouped
         // (slope*S*S)/2 identically to costToBuy's quad term so the two agree to the wei. slope is
         // floored, so slope*S^2/2 <= 0.9*targetScaled: the subtraction never underflows and

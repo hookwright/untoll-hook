@@ -106,10 +106,10 @@ contract CurveReserveTest is HookTestBase {
     ///         instead of silently deploying a launch that can never graduate and has no anti-sniper
     ///         fee. 1e9 tokens / 0.1 ETH and 1e10 tokens / 1 ETH both floor slope to zero.
     function test_flatCurveParams_areRejected() public {
-        vm.expectRevert(LaunchHookErrors.InvalidCurveParams.selector);
+        vm.expectRevert(LaunchHookErrors.CurveSlopeRoundsToZero.selector);
         hook.exposed_deriveCurve(1_000_000_000 ether, 0.1 ether);
 
-        vm.expectRevert(LaunchHookErrors.InvalidCurveParams.selector);
+        vm.expectRevert(LaunchHookErrors.CurveSlopeRoundsToZero.selector);
         hook.exposed_deriveCurve(10_000_000_000 ether, 1 ether);
     }
 

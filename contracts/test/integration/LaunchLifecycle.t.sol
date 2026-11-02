@@ -12,6 +12,7 @@ import {Hooks} from "v4-core/libraries/Hooks.sol";
 import {IHooks} from "v4-core/interfaces/IHooks.sol";
 import {LPFeeLibrary} from "v4-core/libraries/LPFeeLibrary.sol";
 import {StateLibrary} from "v4-core/libraries/StateLibrary.sol";
+import {TickMath} from "v4-core/libraries/TickMath.sol";
 import {SwapParams} from "v4-core/types/PoolOperation.sol";
 import {PoolSwapTest} from "v4-core/test/PoolSwapTest.sol";
 import {HookMiner} from "v4-periphery/utils/HookMiner.sol";
@@ -114,6 +115,12 @@ contract LaunchLifecycleTest is Test, Deployers {
     ///      tick range. This is an ordinary router-supplied limit, exactly what a real router sets;
     ///      it does not skip, mock or soften any part of the hook's settlement.
     function _limit(bool zeroForOne) internal view returns (uint160) {
+        // Round 4: a graduated swap is priced by the AMM, and a one-unit limit made it a near-zero
+        // partial fill that still paid 1.00% of the specified input (now refused, GraduatedPartialFill).
+        // Bonding swaps are priced by the curve and ignore the AMM limit, so they keep the tight one.
+        if (hook.phaseOf(launchId) == ILaunchHook.Phase.Graduated) {
+            return zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1;
+        }
         (uint160 sqrtPriceX96,,,) = manager.getSlot0(launchId);
         return zeroForOne ? sqrtPriceX96 - 1 : sqrtPriceX96 + 1;
     }
@@ -478,7 +485,9 @@ contract LaunchLifecycleTest is Test, Deployers {
         // through. What must still hold is that the hook itself charged nothing beyond its fee.
         uint256 paid = aliceBefore - quote.balanceOf(alice);
         assertGe(paid, collected, "swapper paid less than the hook fee");
-        assertLt(paid - collected, 0.01 ether, "the AMM fill is not bounded by the router price limit");
+        // Round 4: a graduated exact-input buy fills in full or refuses (GraduatedPartialFill), so
+        // the swapper pays exactly the specified input and the hook's cut is exactly 1.00% of it.
+        assertEq(paid * 100, collected * 10_000, "the graduated fee is not exactly 1.00% of the quote paid");
         assertGt(LaunchToken(token).balanceOf(alice), 0, "the graduated pool did not trade");
     }
 

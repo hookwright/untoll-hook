@@ -257,14 +257,16 @@ contract Seat2AdversarialTest is LaunchPoolBase {
 
     // ATTACK 6: caps are raw units with one value for every quote. TokenFactory names USDC (6 dp) as a
     // quote. Property: the per-pool cap binds a USDC launch at all.
+    // Round 4, F7 option B: A6 is an EXPECTED REFUSAL. Unclamped, ten billion USDC over 650,000
+    // sellable tokens gives slope = 18 * 1e16 * 1e36 / (10 * 6.5e23^2) = 4.26e4, nonzero, so the launch
+    // would register. It is refused by name only because the per-pool cap clamped the target to
+    // 100,000 USDC, below the about 234,723 USDC floor for that supply. The refusal is the proof the
+    // cap bound. The cap clamping a USDC target that the curve CAN price is test_F3_* (1,000 supply).
     function test_A6_poolCapBindsSixDecimalQuote() public {
         MockERC20 usdc = new MockERC20("USD", "USD", 6);
         ILaunchHook.LaunchParams memory p = _p();
         p.graduationTarget = uint96(10_000_000_000 * 1e6); // ten billion USDC
-        (, PoolId id) = factory.launch(Currency.wrap(address(usdc)), "U", "U", p);
-        (, uint256 target) = hook.progressOf(id);
-        emit log_named_uint("registered target, whole USDC", target / 1e6);
-        emit log_named_uint("poolCap read as USDC, whole units", hook.poolCap() / 1e6);
-        assertLt(target, p.graduationTarget, "per-pool cap did not bind a ten-billion-USDC target");
+        vm.expectRevert(LaunchHookErrors.CurveSlopeRoundsToZero.selector);
+        factory.launch(Currency.wrap(address(usdc)), "U", "U", p);
     }
 }

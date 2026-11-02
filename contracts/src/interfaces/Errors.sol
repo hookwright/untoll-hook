@@ -65,4 +65,6 @@ library LaunchHookErrors {
     error QuoteDecimalsUnsupported(); // a quote currency whose decimals() is unreadable or above 18
     error NoPendingVault(); // no buyback vault change is queued
     error VaultChangeNotReady(); // the 48-hour buyback vault delay has not elapsed
+    error CurveSlopeRoundsToZero(); // F7: target too small for the sellable supply at SCALE 1e36, refused at init
+    error GraduatedPartialFill(); // a graduated swap whose fee is taken up front did not fill in full (round 4)
 }

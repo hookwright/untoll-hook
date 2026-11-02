@@ -14,6 +14,9 @@ import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
 import {IHooks} from "v4-core/interfaces/IHooks.sol";
 import {PoolSwapTest} from "v4-core/test/PoolSwapTest.sol";
 import {SwapParams} from "v4-core/types/PoolOperation.sol";
+import {StateLibrary} from "v4-core/libraries/StateLibrary.sol";
+import {CustomRevert} from "v4-core/libraries/CustomRevert.sol";
+import {Hooks} from "v4-core/libraries/Hooks.sol";
 
 import {LaunchPoolBase} from "../invariant/LaunchPoolBase.sol";
 import {MockERC20} from "solmate/src/test/utils/mocks/MockERC20.sol";
@@ -94,7 +97,7 @@ contract GateRound3Test is LaunchPoolBase {
 
     function test_F7_measure_sixDecimalQuoteAtMillionSupplyCannotLaunchUnderCap() public {
         MockERC20 usdc = new MockERC20("USD", "USD", 6);
-        vm.expectRevert(LaunchHookErrors.InvalidCurveParams.selector);
+        vm.expectRevert(LaunchHookErrors.CurveSlopeRoundsToZero.selector);
         factory.launch(Currency.wrap(address(usdc)), "U", "U", _p(uint96(10_000_000_000 * 1e6)));
     }
 
@@ -346,5 +349,39 @@ contract GateRound3Test is LaunchPoolBase {
         uint256 b0 = _booked(poolId);
         _swap(key, alice, _buyDir(key, launchToken), -int256(10 ether));
         assertEq(_booked(poolId) - b0, 0.1 ether, "exact-input buy fee moved");
+    }
+
+    // ================================================================== round 4: partial fill
+    /// @dev Round 4 (MoneyPaths counterexample: fee 29,785 on a gross of 29,788). A before-side fee is
+    ///      sized on the specified amount, so a graduated exact-input buy that stops at its price
+    ///      limit must refuse, or the fee exceeds 1.00% of the quote that moved.
+    function test_R4_graduatedPartialFillRefused() public {
+        _graduate();
+        bool zfo = _buyDir(key, launchToken);
+        (uint160 p0,,,) = StateLibrary.getSlot0(manager, poolId);
+        uint160 limit = zfo ? p0 - 1 : p0 + 1; // one unit of price: 1 ether cannot fill inside it
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                CustomRevert.WrappedError.selector,
+                address(hook),
+                IHooks.afterSwap.selector,
+                abi.encodeWithSelector(LaunchHookErrors.GraduatedPartialFill.selector),
+                abi.encodeWithSelector(Hooks.HookCallFailed.selector)
+            )
+        );
+        vm.prank(bob);
+        swapRouter.swap(
+            key,
+            SwapParams({zeroForOne: zfo, amountSpecified: -int256(1 ether), sqrtPriceLimitX96: limit}),
+            PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),
+            ""
+        );
+    }
+
+    function test_R4_graduatedFullFillPaysExactlyOnePercent() public {
+        _graduate();
+        uint256 f0 = _booked(poolId);
+        _swap(key, bob, _buyDir(key, launchToken), -int256(1 ether));
+        assertEq(_booked(poolId) - f0, 0.01 ether, "a filled graduated buy pays 1.00% of the specified quote");
     }
 }
