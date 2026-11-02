@@ -23,6 +23,7 @@ import {BondingCurve} from "./curve/BondingCurve.sol";
 import {LaunchMath} from "./curve/LaunchMath.sol";
 import {LaunchAdmin} from "./admin/LaunchAdmin.sol";
 import {GraduationLib} from "./curve/GraduationLib.sol";
+import {LaunchInitLib} from "./curve/LaunchInitLib.sol";
 import {ILaunchHook} from "./interfaces/ILaunchHook.sol";
 import {Launch} from "./types/Launch.sol";
 import {IHookToken} from "./interfaces/IHookToken.sol";
@@ -469,68 +470,39 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         if (!_isLockedSplit(params.bucketBps)) revert LaunchHookErrors.InvalidBucketSplit();
         if (params.tradeFeeBps != 0 && params.tradeFeeBps != CURVE_FEE_BPS) revert LaunchHookErrors.FeeNotLocked();
 
-        // Snapshot the immutable params. This is the ONLY write of these fields, ever (spec 3.1).
-        L.phase = Phase.Bonding;
-        L.creator = params.creator;
-        L.token = token;
         // The quote side is whichever of the two pool currencies is NOT the launch token. Same
         // orientation rule the swap path and the POL seed use, resolved once here so the claim
         // paths cannot disagree with the accrual paths about what asset a bucket is denominated in.
-        L.quoteCurrency =
+        address quoteCurrency =
             Currency.unwrap(key.currency0) == token ? Currency.unwrap(key.currency1) : Currency.unwrap(key.currency0);
         // PER-POOL CAP: a pool can never escrow more than its graduation target, so the target is
         // bounded by poolCap here, in 18-decimal units (F3), and the curve is solved over the
         // bounded target. This is the ONLY place the per-pool cap binds (F1).
-        uint8 qDec = _quoteDecimals(L.quoteCurrency);
+        uint8 qDec = _quoteDecimals(quoteCurrency);
         uint256 pCap = poolCap() / (10 ** (18 - uint256(qDec))); // the cap in the quote's raw units
         uint96 target = uint256(params.graduationTarget) > pCap ? uint96(pCap) : params.graduationTarget;
-        L.graduationTarget = target;
         _capState[poolId] = PoolCapState({quoteDecimals: qDec, globalCapAtLaunch: uint248(globalCap())});
-        L.tradeFeeBps = CURVE_FEE_BPS;
-        L.snipeWindow = params.snipeWindow;
-        L.perWalletCapBps = params.perWalletCapBps;
-        L.creatorAllocationBps = params.creatorAllocationBps;
-        L.launchBlock = uint64(_blockNumber()); // L2 height, not the L1 estimate (see _blockNumber)
-        L.bucketBps = [PROTOCOL_BPS, CREATOR_BPS, CREW_BPS, BUYBACK_BPS];
-        // Curve params: provisional mapping from curveSupply + target to a linear curve. The exact
-        // basePrice/slope derivation is a tokenomics-architect input (an open decision); here we set
-        // placeholders derived so the curve raises `graduationTarget` over `curveSupply` tokens.
-        L.curveSupply = params.curveSupply; // ITEM 3: stored, not derived
-        (L.basePrice, L.slope) = _deriveCurve(params.curveSupply, target);
-        L.targetCursor =
-            uint128(BondingCurve.targetCursor(BondingCurve.Params(L.basePrice, L.slope), target));
-        // ITEM 5 (operator ruling 2026-07-16): snipeStartBps is DERIVED from k, never an input.
-        // MUST run after the curve params exist, since k is a property of the curve.
-        // params.snipeStartBps is deliberately IGNORED; see _deriveSnipeStartBps.
-        // NOTE: k is measured over the SELLABLE range (the graduation cursor), not over curveSupply.
-        // Since the POL curve reserve landed those are different numbers, and the curve the buyer
-        // actually trades ends at targetCursor, so that is the terminal price the sniper edge is
-        // measured against. Keeps k == 19 and snipeStartBps == 9473 as documented below.
-        L.snipeStartBps = uint16(_deriveSnipeStartBps(L.basePrice, L.slope, L.targetCursor));
-
         // Anchor the bucket-3 accrual epoch's fixed 7-day window at launch time (operator ruling
-        // 2026-07-17). Per-pool launch time is an arbitrary phase, which is what decouples the money
-        // epoch from the global cosmetic season (THE RUN); the two share no clock. See FeeRouter.
+        // 2026-07-17); the money epoch and the cosmetic season share no clock. See FeeRouter.
         _epochStart[poolId] = uint64(block.timestamp);
 
-        // Disclosed pre-mint (never silent): mint the creator allocation now, counted in supply.
-        if (params.creatorAllocationBps > 0) {
-            uint256 alloc = (uint256(params.curveSupply) * params.creatorAllocationBps) / BPS_DENOMINATOR;
-            LaunchToken(token).mint(params.creator, alloc);
-        }
-
-        emit LaunchHookEvents.LaunchInitialized(
-            poolId, token, params.creator, target, params.creatorAllocationBps
+        // Snapshot the immutable params (the ONLY write of these fields, ever, spec 3.1), derive the
+        // curve and snipeStartBps (ITEM 5), mint the disclosed pre-mint, emit LaunchInitialized, and
+        // return the curve TERMINAL price the factory initializes the pool at (H2 / invariant 5;
+        // registerLaunch must run BEFORE poolManager.initialize, see TokenFactory.launch). Round 6b
+        // (EIP-170): runs in the linked LaunchInitLib by DELEGATECALL, bodies verbatim.
+        terminalSqrtPriceX96 = LaunchInitLib.snapshot(
+            L,
+            poolId,
+            key,
+            token,
+            quoteCurrency,
+            params,
+            target,
+            uint64(_blockNumber()),
+            CURVE_FEE_BPS,
+            [PROTOCOL_BPS, CREATOR_BPS, CREW_BPS, BUYBACK_BPS]
         );
-
-        // H2 / invariant 5: hand the factory the price the pool must be INITIALIZED at, which is the
-        // curve's TERMINAL marginal price. The bonding phase never trades on the pool's own AMM (the
-        // hook consumes every bonding swap in full, so v4 receives amountToSwap == 0 and Pool.swap
-        // early-returns without touching slot0), so the pool sits at this price untouched from
-        // creation until the flip, and the POL seed lands at exactly the curve terminal price with no
-        // price-move machinery inside the flip. This is why registerLaunch must run BEFORE
-        // poolManager.initialize (see TokenFactory.launch).
-        terminalSqrtPriceX96 = _curveTerminalSqrtPriceX96(L, key);
     }
 
     // ========================================================================================
