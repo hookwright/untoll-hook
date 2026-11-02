@@ -73,6 +73,10 @@ abstract contract FeeRouter {
         // routed to the team. There is NO withdraw path for this balance (non-custody, inv.6/24);
         // it is consumed only by the graduation flip's POL seed.
         uint256 polAccrued;
+        // Crew bucket (locked split index 2, 2026-11-02): single-beneficiary accrual credited to the
+        // pool's crew escrow, swept only by the pool's registered crew key. ACC_PRECISION-scaled.
+        uint256 crewAccrued;
+        uint256 crewSwept;
     }
 
     /// @notice Epoch bookkeeping for the activity-metered participation rewards (bucket 3).
@@ -318,6 +322,47 @@ abstract contract FeeRouter {
         // accounting is wrong and the swap path must fail closed rather than pay out money the
         // epoch never took in.
         if (e.claimedValue > e.poolSize) revert LaunchHookErrors.RewardOverdraw();
+    }
+
+    /// @notice The LOCKED four-bucket split (gate round 1, 2026-11-02). Index map:
+    ///         [0] protocol (keeps the rounding dust), [1] creator, [2] crew, [3] UNTOLL buyback.
+    ///         No activity metering and no epoch: the crew bucket is a single-beneficiary accrual.
+    function _accrueLockedSplit(PoolId poolId, uint256 fee, uint16[4] memory bucketBps) internal {
+        if (fee == 0) return;
+        uint256 feeScaled = fee * ACC_PRECISION;
+        uint256 toCreator = (feeScaled * bucketBps[1]) / BPS_DENOMINATOR;
+        uint256 toCrew = (feeScaled * bucketBps[2]) / BPS_DENOMINATOR;
+        uint256 toBuyback = (feeScaled * bucketBps[3]) / BPS_DENOMINATOR;
+        uint256 toProtocol = feeScaled - toCreator - toCrew - toBuyback;
+        BucketAccrual storage a = _accrual[poolId];
+        a.treasuryAccrued += toProtocol;
+        a.creatorAccrued += toCreator;
+        a.crewAccrued += toCrew;
+        a.sinkAccrued += toBuyback;
+        emit LaunchHookEvents.FeeSplit(
+            poolId,
+            fee,
+            toProtocol / ACC_PRECISION,
+            toCreator / ACC_PRECISION,
+            toCrew / ACC_PRECISION,
+            toBuyback / ACC_PRECISION
+        );
+    }
+
+    /// @notice Settle a crew sweep (effect before the derived contract's interaction).
+    function _settleCrewSweep(PoolId poolId) internal returns (uint256 amount) {
+        BucketAccrual storage a = _accrual[poolId];
+        amount = (a.crewAccrued - a.crewSwept) / ACC_PRECISION;
+        if (amount == 0) revert LaunchHookErrors.NothingToClaim();
+        a.crewSwept += amount * ACC_PRECISION;
+    }
+
+    /// @notice Settle a buyback sweep of bucket [3] (sinkAccrued is ACC_PRECISION-scaled).
+    function _settleBuybackSweep(PoolId poolId) internal returns (uint256 amount) {
+        BucketAccrual storage a = _accrual[poolId];
+        amount = (a.sinkAccrued - a.sinkSwept) / ACC_PRECISION;
+        if (amount == 0) revert LaunchHookErrors.NothingToClaim();
+        a.sinkSwept += amount * ACC_PRECISION;
     }
 
     /// @notice Settle a treasury sweep of bucket-1 accrual. Anyone may trigger it; the value goes

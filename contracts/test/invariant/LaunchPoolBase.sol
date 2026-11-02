@@ -40,11 +40,12 @@ abstract contract LaunchPoolBase is Test, Deployers {
 
     uint256 internal constant TARGET = 10 ether;
     uint256 internal constant CURVE_SUPPLY = 1_000_000 ether;
-    uint16 internal constant TRADE_FEE_BPS = 100; // 1.00%
+    uint16 internal constant TRADE_FEE_BPS = 200; // 2.00%, the locked curve rate (ruling 2026-10-31)
 
     uint160 internal constant PERMS = uint160(
         Hooks.BEFORE_INITIALIZE_FLAG | Hooks.BEFORE_ADD_LIQUIDITY_FLAG | Hooks.BEFORE_REMOVE_LIQUIDITY_FLAG
             | Hooks.BEFORE_SWAP_FLAG | Hooks.AFTER_SWAP_FLAG | Hooks.BEFORE_SWAP_RETURNS_DELTA_FLAG
+            | Hooks.AFTER_SWAP_RETURNS_DELTA_FLAG
     );
 
     function setUp() public virtual {
@@ -71,7 +72,7 @@ abstract contract LaunchPoolBase is Test, Deployers {
         p.snipeStartBps = 0; // ignored by the hook (derived from k)
         p.perWalletCapBps = 10_000;
         p.creatorAllocationBps = 0;
-        p.bucketBps = [uint16(4500), 3000, 2500, 0];
+        p.bucketBps = [uint16(1500), 4500, 2500, 1500]; // the locked split
 
         (launchToken, poolId) = factory.launch(Currency.wrap(address(quote)), "Meme", "MEME", p);
 

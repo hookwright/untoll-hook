@@ -54,4 +54,11 @@ library LaunchHookErrors {
     error RewardOverdraw();
     error NothingToClaim();
     error NotBeneficiary();
+
+    // --- locked economics + caps (gate round 1, 2026-11-02) ---
+    error FeeNotLocked(); // a launch passed a fee rate other than the hook's locked curve rate
+    error TvlCapExceeded(); // a bonding buy would push escrowed quote over the per-pool or global cap
+    error CapAboveHardLimit(); // a cap setter tried to exceed the hard ceiling constant
+    error NotCrewKey(); // only the pool's registered crew key may sweep or rotate the crew bucket
+    error VaultNotSet(); // the buyback vault has not been set by the protocol
 }

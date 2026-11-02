@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+
+// Gate round 1 (protocol-designer, 2026-11-02): locked fees and split, every graduated swap path
+// charged, TVL caps, crew stream, buyback vault. Sits beside the independent Gauntlet.t.sol.
+
+import {PoolKey} from "v4-core/types/PoolKey.sol";
+import {PoolId, PoolIdLibrary} from "v4-core/types/PoolId.sol";
+import {Currency} from "v4-core/types/Currency.sol";
+import {TickMath} from "v4-core/libraries/TickMath.sol";
+import {PoolSwapTest} from "v4-core/test/PoolSwapTest.sol";
+import {SwapParams} from "v4-core/types/PoolOperation.sol";
+
+import {LaunchPoolBase} from "../invariant/LaunchPoolBase.sol";
+import {LaunchToken} from "../../src/token/LaunchToken.sol";
+import {ILaunchHook} from "../../src/interfaces/ILaunchHook.sol";
+import {LaunchHookErrors} from "../../src/interfaces/Errors.sol";
+
+contract GateRound1Test is LaunchPoolBase {
+    using PoolIdLibrary for PoolKey;
+
+    address internal bob = address(0xB0B);
+    address internal crewKey = address(0xC3E7);
+    address internal vault = address(0xBB7);
+    uint256 internal nonce;
+
+    function setUp() public override {
+        super.setUp();
+        _fund(alice);
+        _fund(bob);
+    }
+
+    function _fund(address a) internal {
+        quote.mint(a, 1e30);
+        vm.startPrank(a);
+        quote.approve(address(swapRouter), type(uint256).max);
+        LaunchToken(launchToken).approve(address(swapRouter), type(uint256).max);
+        vm.stopPrank();
+    }
+
+    function _swap(PoolKey memory k, address actor, bool zeroForOne, int256 amountSpecified) internal {
+        uint160 limit = zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1;
+        vm.prank(actor);
+        swapRouter.swap(
+            k,
+            SwapParams({zeroForOne: zeroForOne, amountSpecified: amountSpecified, sqrtPriceLimitX96: limit}),
+            PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),
+            ""
+        );
+    }
+
+    function extSwap(PoolKey memory k, address actor, bool zfo, int256 amt) external {
+        _swap(k, actor, zfo, amt);
+    }
+
+    function _buyDir(PoolKey memory k, address tok) internal pure returns (bool) {
+        return Currency.unwrap(k.currency1) == tok;
+    }
+
+    function _booked(PoolId id) internal view returns (uint256 b) {
+        (b,) = hook.exposed_accrualTotals(id);
+    }
+
+    function _params(uint96 target) internal view returns (ILaunchHook.LaunchParams memory p) {
+        p.creator = creator;
+        p.graduationTarget = target;
+        p.curveSupply = uint128(CURVE_SUPPLY);
+        p.tradeFeeBps = 200;
+        p.perWalletCapBps = 10_000;
+        p.bucketBps = [uint16(1500), 4500, 2500, 1500];
+    }
+
+    function _launch(ILaunchHook.LaunchParams memory p) internal returns (address tok, PoolId id, PoolKey memory k) {
+        nonce++;
+        (tok, id) = factory.launch(Currency.wrap(address(quote)), string(abi.encodePacked("R", nonce)), "R", p);
+        k = _keyFor(address(quote), tok);
+    }
+
+    function extLaunch(ILaunchHook.LaunchParams memory p) external {
+        _launch(p);
+    }
+
+    function _graduate() internal {
+        _swap(key, bob, _buyDir(key, launchToken), -int256(12 ether));
+        assertEq(uint256(hook.phaseOf(poolId)), uint256(ILaunchHook.Phase.Graduated), "setup: no flip");
+    }
+
+    // ------------------------------------------------------------ (1) locked rates and split
+    function test_R1_lockedFeeConfigView() public view {
+        (uint16 c, uint16 g, uint16[4] memory s) = hook.lockedFeeConfig();
+        assertEq(c, 200);
+        assertEq(g, 100);
+        assertEq(s[0], 1500);
+        assertEq(s[1], 4500);
+        assertEq(s[2], 2500);
+        assertEq(s[3], 1500);
+        uint16[4] memory snap = hook.exposed_bucketBps(poolId);
+        assertEq(snap[1], 4500, "snapshot is not the locked split");
+    }
+
+    function test_R1_launchRefusesOtherFee() public {
+        ILaunchHook.LaunchParams memory p = _params(uint96(TARGET));
+        p.tradeFeeBps = 100;
+        vm.expectRevert(LaunchHookErrors.FeeNotLocked.selector);
+        this.extLaunch(p);
+    }
+
+    function test_R1_launchRefusesOtherSplitThatSumsTo100() public {
+        ILaunchHook.LaunchParams memory p = _params(uint96(TARGET));
+        p.bucketBps = [uint16(3500), 3000, 2500, 1000];
+        vm.expectRevert(LaunchHookErrors.InvalidBucketSplit.selector);
+        this.extLaunch(p);
+    }
+
+    function test_R1_zeroFeeFieldGetsLockedRate() public {
+        ILaunchHook.LaunchParams memory p = _params(uint96(TARGET));
+        p.tradeFeeBps = 0;
+        (address tok, PoolId id, PoolKey memory k) = _launch(p);
+        uint256 b0 = _booked(id);
+        _swap(k, alice, _buyDir(k, tok), -int256(1 ether));
+        assertApproxEqAbs(_booked(id) - b0, (1 ether * 200) / 10_000, 1, "curve fee is not 2.00%");
+    }
+
+    // ------------------------------------------------------------ (2) every graduated path pays 1.00%
+    function test_R2_graduatedExactInBuy() public {
+        _graduate();
+        uint256 b0 = _booked(poolId);
+        _swap(key, alice, _buyDir(key, launchToken), -int256(1 ether));
+        assertApproxEqAbs(_booked(poolId) - b0, (1 ether * 100) / 10_000, 1);
+    }
+
+    function test_R2_graduatedExactInSell() public {
+        _graduate();
+        uint256 amt = LaunchToken(launchToken).balanceOf(bob) / 20;
+        uint256 b0 = _booked(poolId);
+        uint256 q0 = quote.balanceOf(bob);
+        _swap(key, bob, !_buyDir(key, launchToken), -int256(amt));
+        uint256 f = _booked(poolId) - b0;
+        uint256 received = quote.balanceOf(bob) - q0;
+        assertGt(f, 0, "sell paid no fee");
+        assertApproxEqAbs(f, ((received + f) * 100) / 10_000, 1, "sell fee != 1.00% of gross quote out");
+    }
+
+    function test_R2_graduatedExactOutBuy() public {
+        _graduate();
+        uint256 b0 = _booked(poolId);
+        uint256 q0 = quote.balanceOf(alice);
+        uint256 t0 = LaunchToken(launchToken).balanceOf(alice);
+        _swap(key, alice, _buyDir(key, launchToken), int256(100 ether));
+        uint256 f = _booked(poolId) - b0;
+        uint256 paid = q0 - quote.balanceOf(alice);
+        assertEq(LaunchToken(launchToken).balanceOf(alice) - t0, 100 ether, "exact-out amount not delivered");
+        assertGt(f, 0, "exact-out buy paid no fee");
+        assertApproxEqAbs(f, ((paid - f) * 100) / 10_000, 1, "exact-out buy fee != 1.00% of AMM input");
+    }
+
+    function test_R2_graduatedExactOutSell() public {
+        _graduate();
+        uint256 b0 = _booked(poolId);
+        uint256 q0 = quote.balanceOf(bob);
+        _swap(key, bob, !_buyDir(key, launchToken), int256(0.1 ether));
+        assertEq(quote.balanceOf(bob) - q0, 0.1 ether, "exact-out sell did not deliver the asked quote");
+        assertApproxEqAbs(_booked(poolId) - b0, (0.1 ether * 100) / 10_000, 1, "exact-out sell fee off");
+    }
+
+    function test_R2_crossingSwapChargedOnceAtCurveRate() public {
+        uint256 b0 = _booked(poolId);
+        _swap(key, bob, _buyDir(key, launchToken), -int256(12 ether));
+        // the whole gross pays the curve rate inside _bondingSwap, and the AMM remainder is not
+        // charged a second time in afterSwap
+        assertApproxEqAbs(_booked(poolId) - b0, (12 ether * 200) / 10_000, 1, "crossing swap fee off");
+    }
+
+    // ------------------------------------------------------------ (3) TVL caps
+    function test_R3_poolCapBoundsTargetAtLaunch() public {
+        (, PoolId id,) = _launch(_params(uint96(900_000 ether)));
+        (, uint256 target) = hook.progressOf(id);
+        assertEq(target, hook.poolCap(), "target not bounded by the per-pool cap");
+    }
+
+    function test_R3_poolCapRefusesCrossingDeposit() public {
+        vm.prank(pauseGuardian);
+        hook.setTvlCaps(5 ether, hook.globalCap());
+        _swap(key, alice, _buyDir(key, launchToken), -int256(4 ether)); // 3.92 escrowed
+        vm.expectRevert();
+        this.extSwap(key, alice, _buyDir(key, launchToken), -int256(2 ether)); // would reach 5.88
+        (uint256 raised,) = hook.progressOf(poolId);
+        assertLe(raised, 5 ether);
+        // sells still exit under the cap
+        _swap(key, alice, !_buyDir(key, launchToken), -int256(LaunchToken(launchToken).balanceOf(alice) / 2));
+    }
+
+    function test_R3_globalCapRefusesCrossingDeposit() public {
+        vm.prank(pauseGuardian);
+        hook.setTvlCaps(hook.poolCap(), 15 ether);
+        (address tok, PoolId id, PoolKey memory k) = _launch(_params(uint96(TARGET)));
+        _swap(key, alice, _buyDir(key, launchToken), -int256(9 ether)); // 8.82 in pool A
+        vm.expectRevert();
+        this.extSwap(k, alice, _buyDir(k, tok), -int256(9 ether)); // 17.64 total, refused
+        _swap(k, alice, _buyDir(k, tok), -int256(6 ether)); // 14.70 total, accepted
+        assertEq(hook.escrowedByQuote(address(quote)), 14.7 ether, "global escrow ledger off");
+        (uint256 rB,) = hook.progressOf(id);
+        assertEq(rB, 5.88 ether);
+    }
+
+    function test_R3_capSetterBounded() public {
+        vm.expectRevert(LaunchHookErrors.NotAuthorizedToUnpause.selector);
+        hook.setTvlCaps(1, 1);
+        uint256 maxPool = hook.MAX_POOL_CAP();
+        uint256 maxGlobal = hook.MAX_GLOBAL_CAP();
+        vm.startPrank(pauseGuardian);
+        vm.expectRevert(LaunchHookErrors.CapAboveHardLimit.selector);
+        hook.setTvlCaps(maxPool + 1, 1);
+        vm.expectRevert(LaunchHookErrors.CapAboveHardLimit.selector);
+        hook.setTvlCaps(1, maxGlobal + 1);
+        hook.setTvlCaps(maxPool, maxGlobal);
+        vm.stopPrank();
+    }
+
+    function test_R3_flipReleasesGlobalEscrow() public {
+        _graduate();
+        assertEq(hook.escrowedByQuote(address(quote)), 0, "graduated raise still counted as escrow");
+    }
+
+    // ------------------------------------------------------------ (4) crew stream
+    function test_R4_crewStream() public {
+        _swap(key, alice, _buyDir(key, launchToken), -int256(4 ether));
+        uint256 owed = hook.claimableCrew(poolId);
+        assertApproxEqAbs(owed, (((4 ether * 200) / 10_000) * 2500) / 10_000, 1, "crew share != 25% of fee");
+        vm.expectRevert(LaunchHookErrors.NotCrewKey.selector);
+        hook.sweepCrew(poolId, alice); // no key registered
+        vm.prank(alice);
+        vm.expectRevert(LaunchHookErrors.NotCrewKey.selector);
+        hook.setCrewKey(poolId, alice); // only the protocol registers first
+        hook.setCrewKey(poolId, crewKey); // deployOwner == this test
+        vm.prank(alice);
+        vm.expectRevert(LaunchHookErrors.NotCrewKey.selector);
+        hook.sweepCrew(poolId, alice);
+        vm.prank(crewKey);
+        hook.sweepCrew(poolId, address(0xD00D));
+        assertEq(quote.balanceOf(address(0xD00D)), owed, "crew sweep != claimable");
+        assertEq(hook.claimableCrew(poolId), 0);
+        // the protocol cannot redirect a registered key; the key can rotate itself
+        vm.expectRevert(LaunchHookErrors.NotCrewKey.selector);
+        hook.setCrewKey(poolId, address(this));
+        vm.prank(crewKey);
+        hook.setCrewKey(poolId, address(0xC4E8));
+        assertEq(hook.crewKeyOf(poolId), address(0xC4E8));
+        assertTrue(hook.crewEscrowOf(poolId) != address(0));
+    }
+
+    // ------------------------------------------------------------ (5) buyback vault
+    function test_R5_buybackVault() public {
+        _swap(key, alice, _buyDir(key, launchToken), -int256(4 ether));
+        uint256 owed = hook.claimableBuyback(poolId);
+        assertApproxEqAbs(owed, (((4 ether * 200) / 10_000) * 1500) / 10_000, 1, "buyback share != 15% of fee");
+        vm.expectRevert(LaunchHookErrors.VaultNotSet.selector);
+        hook.sweepBuyback(poolId);
+        vm.prank(alice);
+        vm.expectRevert(LaunchHookErrors.NotAuthorizedToUnpause.selector);
+        hook.setBuybackVault(alice);
+        hook.setBuybackVault(vault);
+        vm.prank(alice); // anyone may trigger; value goes only to the vault
+        hook.sweepBuyback(poolId);
+        assertEq(quote.balanceOf(vault), owed, "vault did not receive the buyback bucket");
+        vm.expectRevert(LaunchHookErrors.NothingToClaim.selector);
+        hook.sweepBuyback(poolId);
+    }
+
+    // ------------------------------------------------------------ conservation across all four buckets
+    function testFuzz_R6_bucketsSumToFeeLocked(uint256 amt) public {
+        amt = bound(amt, 1e12, 9 ether);
+        uint256 b0 = _booked(poolId);
+        _swap(key, alice, _buyDir(key, launchToken), -int256(amt));
+        uint256 fee = (amt * 200) / 10_000;
+        assertApproxEqAbs(_booked(poolId) - b0, fee, 1);
+        assertApproxEqAbs(hook.claimableCreatorFee(poolId), (fee * 4500) / 10_000, 1);
+        assertApproxEqAbs(hook.claimableCrew(poolId), (fee * 2500) / 10_000, 1);
+        assertApproxEqAbs(hook.claimableBuyback(poolId), (fee * 1500) / 10_000, 1);
+    }
+}

@@ -94,4 +94,11 @@ library LaunchHookEvents {
 
     event NewLaunchesPaused(address indexed guardian, uint64 autoExpiry);
     event NewLaunchesUnpaused(address indexed by);
+
+    // --- locked economics + caps (gate round 1, 2026-11-02) ---
+    event TvlCapsSet(uint256 poolCap, uint256 globalCap);
+    event CrewKeySet(PoolId indexed poolId, address indexed key);
+    event CrewSwept(PoolId indexed poolId, address indexed escrow, address indexed to, uint256 amount);
+    event BuybackVaultSet(address indexed vault);
+    event BuybackSwept(PoolId indexed poolId, address indexed vault, uint256 amount);
 }

@@ -5,8 +5,7 @@
 **Testnet-bound.** The contracts compile and the invariant + unit suite is green,
 but a formal security review precedes mainnet, and two settlement seams are still to be authored (see
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) Section 7). Do not deploy this to mainnet or place real
-value behind the hook until an external review of the graduate-in-place core is complete. Compiling is
-a green suite is not a mainnet guarantee.
+value behind the hook until an external review of the graduate-in-place core is complete. Compiling is not shipping, and a green suite is not a mainnet guarantee.
 
 ## Reporting a vulnerability
 

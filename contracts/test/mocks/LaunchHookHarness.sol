@@ -134,7 +134,7 @@ contract LaunchHookHarness is LaunchHook {
     ///      measures independently. Read-only; adds no production logic.
     function exposed_accrualTotals(PoolId poolId) external view returns (uint256 bucketsWei, uint256 polWei) {
         BucketAccrual storage a = _accrual[poolId];
-        bucketsWei = (a.treasuryAccrued + a.creatorAccrued + a.rewardPoolAccrued + a.sinkAccrued) / ACC_PRECISION;
+        bucketsWei = (a.treasuryAccrued + a.creatorAccrued + a.rewardPoolAccrued + a.sinkAccrued + a.crewAccrued) / ACC_PRECISION;
         polWei = a.polAccrued;
     }
 

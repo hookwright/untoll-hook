@@ -45,6 +45,7 @@ abstract contract HookTestBase is Test, Deployers {
     uint160 internal constant PERMS = uint160(
         Hooks.BEFORE_INITIALIZE_FLAG | Hooks.BEFORE_ADD_LIQUIDITY_FLAG | Hooks.BEFORE_REMOVE_LIQUIDITY_FLAG
             | Hooks.BEFORE_SWAP_FLAG | Hooks.AFTER_SWAP_FLAG | Hooks.BEFORE_SWAP_RETURNS_DELTA_FLAG
+            | Hooks.AFTER_SWAP_RETURNS_DELTA_FLAG
     );
 
     function setUp() public virtual {
@@ -85,11 +86,11 @@ abstract contract HookTestBase is Test, Deployers {
         p.graduationTarget = 10 ether;
         p.curveSupply = 1_000_000 ether;
         p.snipeWindow = 20;
-        p.tradeFeeBps = 100; // 1.00%
+        p.tradeFeeBps = 200; // 2.00%, locked
         p.snipeStartBps = 500; // 5.00% at block 0
         p.perWalletCapBps = 100; // 1% of target per sender in the window
         p.creatorAllocationBps = 0;
-        p.bucketBps = [uint16(4500), 3000, 2500, 0]; // Model A: bucket 4 == 0
+        p.bucketBps = [uint16(1500), 4500, 2500, 1500]; // the locked split
 
         // Build a canonical dynamic-fee key with the deployed hook attached.
         key = PoolKey({

@@ -175,6 +175,22 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         return TransientSlot.tload(TransientSlot.asUint256(_GRAD_FEE_SLOT));
     }
 
+    bytes32 private constant _GRAD_SWAP_SLOT = keccak256("untoll.launchhook.transient.gradSwap");
+
+    function _gradSwap() internal view returns (bool v) {
+        bytes32 slot = _GRAD_SWAP_SLOT;
+        assembly ("memory-safe") {
+            v := tload(slot)
+        }
+    }
+
+    function _setGradSwap(bool v) internal {
+        bytes32 slot = _GRAD_SWAP_SLOT;
+        assembly ("memory-safe") {
+            tstore(slot, v)
+        }
+    }
+
     function _setGradFee(uint256 v) internal {
         TransientSlot.tstore(TransientSlot.asUint256(_GRAD_FEE_SLOT), v);
     }
@@ -213,6 +229,47 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///         correct: under Decision 1 one hook == one launch, so pausing is per-launch.
     uint64 public pauseExpiry;
 
+    // ========================================================================================
+    // LOCKED ECONOMICS (node ruling 2026-10-31 20:30, gate round 1 2026-11-02). Constants, not
+    // parameters: no launcher, no owner and no guardian can change a rate or a share.
+    // ========================================================================================
+
+    /// @notice Hook fee on every bonding-curve trade: 2.00%.
+    uint16 public constant CURVE_FEE_BPS = 200;
+    /// @notice Hook fee on every graduated trade (buys and sells, exact-input and exact-output): 1.00%.
+    uint16 public constant GRADUATED_FEE_BPS = 100;
+    /// @notice The split, same shares on both sides of graduation. Index [0] keeps the rounding dust.
+    uint16 public constant PROTOCOL_BPS = 1500; // bucket [0]
+    uint16 public constant CREATOR_BPS = 4500; // bucket [1]
+    uint16 public constant CREW_BPS = 2500; // bucket [2], the token's own crew
+    uint16 public constant BUYBACK_BPS = 1500; // bucket [3], UNTOLL buyback
+
+    // ========================================================================================
+    // TVL CAPS on escrowed quote (gate round 1). Settable by the pause guardian, bounded above by
+    // hard constants. Raw units of the quote currency; the global cap is tracked per quote currency.
+    // PROPOSED values for an 18-decimal quote; the node has not signed them.
+    // ========================================================================================
+
+    uint256 public constant MAX_POOL_CAP = 1_000_000 ether;
+    uint256 public constant MAX_GLOBAL_CAP = 10_000_000 ether;
+    uint256 public constant DEFAULT_POOL_CAP = 100_000 ether;
+    uint256 public constant DEFAULT_GLOBAL_CAP = 500_000 ether;
+
+    /// @notice Per-pool escrow ceiling. A launch's graduation target is bounded by it at registration.
+    uint256 public poolCap;
+    /// @notice Ceiling on the sum of bonding escrow across all pools sharing one quote currency.
+    uint256 public globalCap;
+    /// @notice Live bonding escrow per quote currency (quoteRaised summed over pools still bonding).
+    mapping(address => uint256) public escrowedByQuote;
+
+    // --- crew stream + buyback vault (gate round 1) ---
+
+    /// @notice The key allowed to sweep a pool's crew bucket. Set first by the protocol (deployOwner),
+    ///         rotated afterwards only by the current key.
+    mapping(PoolId => address) public crewKeyOf;
+    /// @notice Where the buyback bucket is swept. Protocol-set (deployOwner).
+    address public buybackVault;
+
     /// @param _poolManager the v4 PoolManager (chain-agnostic; Robinhood Chain target at deploy)
     /// @param _treasury bucket-1 recipient
     /// @param _pauseGuardian the pause multisig (must be disjoint from treasury/timelock, M4)
@@ -248,6 +305,8 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         treasury = _treasury;
         pauseGuardian = _pauseGuardian;
         deployOwner = _deployOwner; // wires factory + hookToken; no land-grab window (M3)
+        poolCap = DEFAULT_POOL_CAP;
+        globalCap = DEFAULT_GLOBAL_CAP;
     }
 
     /// @notice Wire a freshly-created CLONE to the factory that created it. Callable exactly once,
@@ -326,7 +385,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             beforeDonate: false,
             afterDonate: false,
             beforeSwapReturnDelta: true,
-            afterSwapReturnDelta: false,
+            afterSwapReturnDelta: true, // graduated sells + exact-output buys pay the fee (gate round 1)
             afterAddLiquidityReturnDelta: false,
             afterRemoveLiquidityReturnDelta: false
         });
@@ -354,6 +413,11 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             revert LaunchHookErrors.WrongPhase(); // reuse: not eligible to launch
         }
 
+        // LOCKED ECONOMICS: the split must be exactly the locked split, and the fee field must be 0
+        // or exactly the locked curve rate; anything else is refused. Stored values are the constants.
+        if (!_isLockedSplit(params.bucketBps)) revert LaunchHookErrors.InvalidBucketSplit();
+        if (params.tradeFeeBps != 0 && params.tradeFeeBps != CURVE_FEE_BPS) revert LaunchHookErrors.FeeNotLocked();
+
         // Snapshot the immutable params. This is the ONLY write of these fields, ever (spec 3.1).
         L.phase = Phase.Bonding;
         L.creator = params.creator;
@@ -363,20 +427,23 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         // paths cannot disagree with the accrual paths about what asset a bucket is denominated in.
         L.quoteCurrency =
             Currency.unwrap(key.currency0) == token ? Currency.unwrap(key.currency1) : Currency.unwrap(key.currency0);
-        L.graduationTarget = params.graduationTarget;
-        L.tradeFeeBps = params.tradeFeeBps;
+        // PER-POOL CAP: a pool can never escrow more than its graduation target, so the target is
+        // bounded by poolCap here and the curve is solved over the bounded target.
+        uint96 target = params.graduationTarget > poolCap ? uint96(poolCap) : params.graduationTarget;
+        L.graduationTarget = target;
+        L.tradeFeeBps = CURVE_FEE_BPS;
         L.snipeWindow = params.snipeWindow;
         L.perWalletCapBps = params.perWalletCapBps;
         L.creatorAllocationBps = params.creatorAllocationBps;
         L.launchBlock = uint64(_blockNumber()); // L2 height, not the L1 estimate (see _blockNumber)
-        L.bucketBps = params.bucketBps;
+        L.bucketBps = [PROTOCOL_BPS, CREATOR_BPS, CREW_BPS, BUYBACK_BPS];
         // Curve params: provisional mapping from curveSupply + target to a linear curve. The exact
         // basePrice/slope derivation is a tokenomics-architect input (an open decision); here we set
         // placeholders derived so the curve raises `graduationTarget` over `curveSupply` tokens.
         L.curveSupply = params.curveSupply; // ITEM 3: stored, not derived
-        (L.basePrice, L.slope) = _deriveCurve(params.curveSupply, params.graduationTarget);
+        (L.basePrice, L.slope) = _deriveCurve(params.curveSupply, target);
         L.targetCursor =
-            uint128(BondingCurve.targetCursor(BondingCurve.Params(L.basePrice, L.slope), params.graduationTarget));
+            uint128(BondingCurve.targetCursor(BondingCurve.Params(L.basePrice, L.slope), target));
         // ITEM 5 (operator ruling 2026-07-16): snipeStartBps is DERIVED from k, never an input.
         // MUST run after the curve params exist, since k is a property of the curve.
         // params.snipeStartBps is deliberately IGNORED; see _deriveSnipeStartBps.
@@ -398,7 +465,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         }
 
         emit LaunchHookEvents.LaunchInitialized(
-            poolId, token, params.creator, params.graduationTarget, params.creatorAllocationBps
+            poolId, token, params.creator, target, params.creatorAllocationBps
         );
 
         // H2 / invariant 5: hand the factory the price the pool must be INITIALIZED at, which is the
@@ -506,6 +573,9 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             // Curve OFF: the pool prices the swap on its own AMM. The hook COLLECTS its fee here,
             // off the swap's input, before the AMM sees it (this is the graduated-swap fee
             // collection mechanism that used to be unwired), then afterSwap accrues it accrue-only.
+            // Marks this swap as graduated at entry, so afterSwap charges its side and a swap that
+            // CROSSED graduation inside _bondingSwap (bonding fee already paid) is never charged twice.
+            _setGradSwap(true);
             uint256 gfee = _graduatedFee(L, key, params);
             _setGradFee(gfee);
             if (gfee == 0) return (this.beforeSwap.selector, BeforeSwapDelta.wrap(0), 0);
@@ -513,7 +583,9 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             // currency, so v4 nets it out of amountToSwap and the AMM prices only the remainder.
             // Taken as ERC-6909 claims (no real transfer needed mid-callback; the swapper's own
             // settlement backs it), which is the same escrow form the bonding path uses.
-            (params.zeroForOne ? key.currency0 : key.currency1).take(poolManager, address(this), gfee, true);
+            // Gate round 1: both before-side cases charge in the QUOTE (exact-input buy: quote in;
+            // exact-output sell: quote out, the AMM is asked for out + fee).
+            Currency.wrap(L.quoteCurrency).take(poolManager, address(this), gfee, true);
             return (this.beforeSwap.selector, toBeforeSwapDelta(int128(uint128(gfee)), 0), 0);
         }
 
@@ -554,6 +626,12 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
                 cp.fillWithCrossing(L.tokensSold, L.targetCursor, netQuoteIn);
 
             // Effects: advance the cursor on the NET quote actually consumed by the curve.
+            // TVL CAPS: refuse the deposit that would cross either ceiling. Sells are never capped.
+            if (uint256(L.quoteRaised) + quoteSpent > poolCap) revert LaunchHookErrors.TvlCapExceeded();
+            uint256 escrowed = escrowedByQuote[L.quoteCurrency] + quoteSpent;
+            if (escrowed > globalCap) revert LaunchHookErrors.TvlCapExceeded();
+            escrowedByQuote[L.quoteCurrency] = escrowed;
+
             L.tokensSold += uint128(tokensOut);
             L.quoteRaised += uint96(quoteSpent);
 
@@ -571,7 +649,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             // bucket-3 activity + the NF2 creator-own-pool exclusion see `sender`, and `sender`
             // is the ROUTER in any routed trade, not the end user (corrected 2026-07-19; see the
             // note above _beforeSwap). This is the open H1 defect, not a fix.
-            _accrueSplit(poolId, sender, curveFee, L.bucketBps, L.creator);
+            _accrueLockedSplit(poolId, curveFee, L.bucketBps);
 
             // --- CURRENCY SETTLEMENT, AUTHORED FRESH (not via super; ARCHITECTURE.md section 7) ---
             //
@@ -640,6 +718,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             // Effects before the token burn (interaction): update the cursor and escrow.
             L.tokensSold -= uint128(tokensIn);
             L.quoteRaised -= uint96(grossRefund); // full gross leaves escrow; fee is retained/split
+            escrowedByQuote[L.quoteCurrency] -= grossRefund;
 
             // Punitive-to-POL applies on sells inside the window too (symmetry, spec 1.6).
             uint256 punitive = _punitivePortion(L, grossRefund, feeBps);
@@ -649,7 +728,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
                 _accrueTreasuryPOL(poolId, punitive);
                 emit LaunchHookEvents.SnipeTaxToPOL(poolId, sender, punitive);
             }
-            _accrueSplit(poolId, sender, sellFee, L.bucketBps, L.creator);
+            _accrueLockedSplit(poolId, sellFee, L.bucketBps);
 
             // --- CURRENCY SETTLEMENT, AUTHORED FRESH ---
             // The seller's tokens arrive through the POOL (v4 nets the swapper's side), so the hook
@@ -703,6 +782,8 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     function _graduate(PoolId poolId, PoolKey calldata key, Launch storage L) internal {
         // (a) arm the transient all-entry-point guard for the Graduating state.
         L.phase = Phase.Graduating;
+        // The raise becomes POL at the flip: it is no longer bonding escrow under the caps.
+        escrowedByQuote[L.quoteCurrency] -= L.quoteRaised;
 
         // POL is funded from the escrowed quote PLUS the anti-sniper punitive tax (spec 1.6: the
         // tax deepens POL, not the team) PLUS the remaining unsold curve inventory as the token side.
@@ -833,10 +914,10 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///      (nonexistent, by design) interaction (checks-effects-interactions).
     ///      Signature matches the v4 IHooks.afterSwap the base exposes; shown in provisional form.
     function _afterSwap(
-        address sender,
+        address,
         PoolKey calldata key,
-        SwapParams calldata, /*params*/
-        BalanceDelta, /*delta*/
+        SwapParams calldata params,
+        BalanceDelta delta,
         bytes calldata
     )
         internal
@@ -858,8 +939,28 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
             // the hook did not take. Zero on the graduation-crossing swap (it entered in Bonding).
             uint256 fee = _gradFee();
             _setGradFee(0);
-            _accrueSplit(poolId, sender, fee, L.bucketBps, L.creator); // NO external call (inv.15)
+            int128 afterFee;
+            if (_gradSwap()) {
+                _setGradSwap(false);
+                // After-side cases, charged on the UNSPECIFIED currency, which is the quote:
+                // exact-input sell (quote out) and exact-output buy (quote in).
+                bool exactIn = params.amountSpecified < 0;
+                bool buy = _isBuy(L, key, params);
+                if (exactIn != buy) {
+                    bool quoteIs0 = Currency.unwrap(key.currency0) == L.quoteCurrency;
+                    int128 q = quoteIs0 ? delta.amount0() : delta.amount1();
+                    uint256 quoteAbs = q < 0 ? uint256(uint128(-q)) : uint256(uint128(q));
+                    uint256 f = (quoteAbs * GRADUATED_FEE_BPS) / BPS_DENOMINATOR;
+                    if (f > 0) {
+                        Currency.wrap(L.quoteCurrency).take(poolManager, address(this), f, true);
+                        afterFee = int128(uint128(f));
+                        fee += f;
+                    }
+                }
+            }
+            _accrueLockedSplit(poolId, fee, L.bucketBps); // accrual only, no transfer out (inv.15)
             _setSplitLock(false);
+            return (this.afterSwap.selector, afterFee);
         }
         // Bonding-phase progress + participation counters are updated in _bondingSwap already; a
         // second metering here would double-count, so afterSwap does not re-meter bonding trades.
@@ -1073,6 +1174,86 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         if (msg.sender != pauseGuardian) revert LaunchHookErrors.NotAuthorizedToUnpause();
         pauseExpiry = 0;
         emit LaunchHookEvents.NewLaunchesUnpaused(msg.sender);
+    }
+
+    // ========================================================================================
+    // GATE ROUND 1 SURFACE (2026-11-02): locked-fee view, caps, crew stream, buyback vault.
+    // ========================================================================================
+
+    /// @notice The locked economics, for any reader: curve rate, graduated rate, and the split
+    ///         [protocol, creator, crew, buyback] in bps.
+    function lockedFeeConfig() external pure returns (uint16 curveFeeBps, uint16 graduatedFeeBps, uint16[4] memory split) {
+        return (CURVE_FEE_BPS, GRADUATED_FEE_BPS, [PROTOCOL_BPS, CREATOR_BPS, CREW_BPS, BUYBACK_BPS]);
+    }
+
+    function _isLockedSplit(uint16[4] calldata b) internal pure returns (bool) {
+        return b[0] == PROTOCOL_BPS && b[1] == CREATOR_BPS && b[2] == CREW_BPS && b[3] == BUYBACK_BPS;
+    }
+
+    /// @notice Guardian sets the caps, never above the hard ceilings. Lowering a cap only refuses
+    ///         new bonding deposits; it never blocks a sell, a claim or a sweep.
+    function setTvlCaps(uint256 newPoolCap, uint256 newGlobalCap) external {
+        if (msg.sender != pauseGuardian) revert LaunchHookErrors.NotAuthorizedToUnpause();
+        if (newPoolCap > MAX_POOL_CAP || newGlobalCap > MAX_GLOBAL_CAP) revert LaunchHookErrors.CapAboveHardLimit();
+        poolCap = newPoolCap;
+        globalCap = newGlobalCap;
+        emit LaunchHookEvents.TvlCapsSet(newPoolCap, newGlobalCap);
+    }
+
+    /// @notice The crew escrow identity for a pool: a deterministic address derived from the PoolId.
+    ///         The crew bucket is credited to it in the hook's ledger and leaves only via sweepCrew.
+    function crewEscrowOf(PoolId poolId) public pure returns (address) {
+        return address(uint160(uint256(keccak256(abi.encodePacked("untoll.crew.escrow", PoolId.unwrap(poolId))))));
+    }
+
+    /// @notice Register or rotate a pool's crew key. First set: protocol (deployOwner) only.
+    ///         After that: only the current crew key can rotate it, so the protocol cannot redirect it.
+    function setCrewKey(PoolId poolId, address key) external {
+        if (key == address(0)) revert LaunchHookErrors.ZeroAddress();
+        if (_launch[poolId].token == address(0)) revert LaunchHookErrors.LaunchNotFound();
+        address current = crewKeyOf[poolId];
+        if (current == address(0) ? msg.sender != deployOwner : msg.sender != current) {
+            revert LaunchHookErrors.NotCrewKey();
+        }
+        crewKeyOf[poolId] = key;
+        emit LaunchHookEvents.CrewKeySet(poolId, key);
+    }
+
+    function claimableCrew(PoolId poolId) external view returns (uint256) {
+        BucketAccrual storage a = _accrual[poolId];
+        return (a.crewAccrued - a.crewSwept) / ACC_PRECISION;
+    }
+
+    /// @notice Sweep the pool's crew bucket. Only the pool's registered crew key may call it.
+    function sweepCrew(PoolId poolId, address to) external {
+        if (msg.sender != crewKeyOf[poolId] || msg.sender == address(0)) revert LaunchHookErrors.NotCrewKey();
+        if (to == address(0)) revert LaunchHookErrors.ZeroAddress();
+        uint256 amount = _settleCrewSweep(poolId); // effect before interaction
+        _payout(poolId, to, amount);
+        emit LaunchHookEvents.CrewSwept(poolId, crewEscrowOf(poolId), to, amount);
+    }
+
+    /// @notice Protocol sets the buyback vault.
+    function setBuybackVault(address vault) external {
+        if (msg.sender != deployOwner) revert LaunchHookErrors.NotAuthorizedToUnpause(); // owner-only
+        if (vault == address(0)) revert LaunchHookErrors.ZeroAddress();
+        buybackVault = vault;
+        emit LaunchHookEvents.BuybackVaultSet(vault);
+    }
+
+    function claimableBuyback(PoolId poolId) external view returns (uint256) {
+        BucketAccrual storage a = _accrual[poolId];
+        return (a.sinkAccrued - a.sinkSwept) / ACC_PRECISION;
+    }
+
+    /// @notice Sweep the buyback bucket to the vault. Anyone may trigger it; the value goes only to
+    ///         the protocol-set vault.
+    function sweepBuyback(PoolId poolId) external {
+        address vault = buybackVault;
+        if (vault == address(0)) revert LaunchHookErrors.VaultNotSet();
+        uint256 amount = _settleBuybackSweep(poolId);
+        _payout(poolId, vault, amount);
+        emit LaunchHookEvents.BuybackSwept(poolId, vault, amount);
     }
 
     // ========================================================================================
@@ -1462,8 +1643,17 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         view
         returns (uint256)
     {
-        if (params.amountSpecified >= 0) return 0; // exact-output: out of scope, same as bonding
-        if (!_isBuy(L, key, params)) return 0; // token-in sell: see the scope note above
-        return (uint256(-params.amountSpecified) * L.tradeFeeBps) / BPS_DENOMINATOR;
+        // Gate round 1: only the BEFORE-side cases are priced here, both on the specified QUOTE amount.
+        //   exact-input buy  (specified = quote in)  -> fee off the input
+        //   exact-output sell (specified = quote out) -> the AMM is asked for out + fee, fee kept
+        // The other two (exact-input sell, exact-output buy) are charged in _afterSwap.
+        bool buy = _isBuy(L, key, params);
+        if (params.amountSpecified < 0 && buy) {
+            return (uint256(-params.amountSpecified) * GRADUATED_FEE_BPS) / BPS_DENOMINATOR;
+        }
+        if (params.amountSpecified > 0 && !buy) {
+            return (uint256(params.amountSpecified) * GRADUATED_FEE_BPS) / BPS_DENOMINATOR;
+        }
+        return 0;
     }
 }
