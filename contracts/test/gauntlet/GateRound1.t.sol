@@ -270,23 +270,56 @@ contract GateRound1Test is LaunchPoolBase {
 
     // ------------------------------------------------------------ (5) buyback vault
     function test_R5_buybackVault() public {
-        _swap(key, alice, _buyDir(key, launchToken), -int256(4 ether));
-        uint256 owed = hook.claimableBuyback(poolId);
-        assertApproxEqAbs(owed, (((4 ether * 200) / 10_000) * 1500) / 10_000, 1, "buyback share != 15% of fee");
+        address vault2 = address(0xBB8);
+        // nothing accrued and no vault yet: a sweep refuses
         vm.expectRevert(LaunchHookErrors.VaultNotSet.selector);
         hook.sweepBuyback(poolId);
         vm.prank(alice);
         vm.expectRevert(LaunchHookErrors.NotAuthorizedToUnpause.selector);
         hook.setBuybackVault(alice);
-        // round 5 (S3-3): buyback accrued first, so the first set queues behind the 48-hour delay
-        vm.warp(block.timestamp + 48 hours);
-        hook.executeBuybackVaultChange();
+
+        // branch 1 (S3-3): first set with zero accrued buyback applies at once, nothing pending
         hook.setBuybackVault(vault);
+        assertEq(hook.buybackVault(), vault, "first set with zero accrual must apply immediately");
+        assertEq(hook.pendingBuybackVault(), address(0), "first set with zero accrual must not queue");
+        vm.expectRevert(LaunchHookErrors.NoPendingVault.selector);
+        hook.executeBuybackVaultChange();
+
+        // a trade accrues the buyback share
+        _swap(key, alice, _buyDir(key, launchToken), -int256(4 ether));
+        uint256 owed = hook.claimableBuyback(poolId);
+        assertApproxEqAbs(owed, (((4 ether * 200) / 10_000) * 1500) / 10_000, 1, "buyback share != 15% of fee");
+        assertGt(owed, 0, "trade did not accrue buyback");
+
+        // branch 2: with buyback accrued, a later set queues behind the 48-hour delay
+        hook.setBuybackVault(vault2);
+        assertEq(hook.buybackVault(), vault, "queued change must not apply at once");
+        assertEq(hook.pendingBuybackVault(), vault2, "second set did not queue");
+        vm.expectRevert(LaunchHookErrors.VaultChangeNotReady.selector);
+        hook.executeBuybackVaultChange();
+
+        // inside the window every sweep still pays the current vault
         vm.prank(alice); // anyone may trigger; value goes only to the vault
         hook.sweepBuyback(poolId);
         assertEq(quote.balanceOf(vault), owed, "vault did not receive the buyback bucket");
         vm.expectRevert(LaunchHookErrors.NothingToClaim.selector);
         hook.sweepBuyback(poolId);
+
+        vm.warp(block.timestamp + 48 hours - 1);
+        vm.expectRevert(LaunchHookErrors.VaultChangeNotReady.selector);
+        hook.executeBuybackVaultChange();
+        vm.warp(block.timestamp + 1);
+        hook.executeBuybackVaultChange();
+        assertEq(hook.buybackVault(), vault2, "queued change did not execute after 48 hours");
+        assertEq(hook.pendingBuybackVault(), address(0), "pending not cleared");
+
+        // after the change, the next accrual pays the new vault only
+        _swap(key, bob, _buyDir(key, launchToken), -int256(2 ether));
+        uint256 owed2 = hook.claimableBuyback(poolId);
+        assertGt(owed2, 0, "second trade did not accrue buyback");
+        hook.sweepBuyback(poolId);
+        assertEq(quote.balanceOf(vault2), owed2, "new vault did not receive the bucket");
+        assertEq(quote.balanceOf(vault), owed, "old vault paid after the change");
     }
 
     // ------------------------------------------------------------ conservation across all four buckets
