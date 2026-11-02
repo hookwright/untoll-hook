@@ -260,23 +260,22 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     //     EIP-1167 clone that never ran the constructor reads the defaults (F2).
     // ========================================================================================
 
-    uint256 public constant MAX_POOL_CAP = 1_000_000 ether;
-    uint256 public constant MAX_GLOBAL_CAP = 10_000_000 ether;
-    uint256 public constant DEFAULT_POOL_CAP = 100_000 ether;
-    uint256 public constant DEFAULT_GLOBAL_CAP = 500_000 ether;
+    uint256 public constant MAX_POOL_CAP = LaunchAdmin.MAX_POOL_CAP;
+    uint256 public constant MAX_GLOBAL_CAP = LaunchAdmin.MAX_GLOBAL_CAP;
+    uint256 public constant DEFAULT_POOL_CAP = LaunchAdmin.DEFAULT_POOL_CAP;
+    uint256 public constant DEFAULT_GLOBAL_CAP = LaunchAdmin.DEFAULT_GLOBAL_CAP;
     /// @notice How long a guardian-set cap holds as written: the pause bound (M4).
-    uint64 public constant CAP_LOWER_WINDOW = 7 days;
+    uint64 public constant CAP_LOWER_WINDOW = LaunchAdmin.CAP_LOWER_WINDOW;
 
-    /// @dev The values the guardian last wrote. Zero (a clone, or never set) reads as the default.
-    uint256 internal _poolCapSet;
-    uint256 internal _globalCapSet;
-    /// @dev S3-2: the PERMANENT values. Only a write at or above the permanent value (a raise)
-    ///      moves them; a write below is a lower that binds for CAP_LOWER_WINDOW and then hands
-    ///      back to these. Zero reads as the default.
-    uint256 internal _poolCapBase;
-    uint256 internal _globalCapBase;
+    /// @dev The guardian-written caps (set, S3-2 permanent base, expiry), one struct since round 6b
+    ///      so the linked LaunchAdmin.setTvlCaps can write them by DELEGATECALL. Zero reads as the
+    ///      default (F2). Storage layout changed vs d5b0a87 (fresh deploy only); ABI unchanged.
+    LaunchAdmin.TvlCaps internal _caps;
+
     /// @notice The instant the guardian-set caps stop binding below the defaults.
-    uint64 public capsExpiry;
+    function capsExpiry() external view returns (uint64) {
+        return _caps.expiry;
+    }
 
     /// @notice Live bonding escrow per quote currency, in that currency's RAW units (quoteRaised
     ///         summed over pools still bonding).
@@ -1171,40 +1170,24 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///         written values bind below the defaults for CAP_LOWER_WINDOW only (F1). It never blocks
     ///         a sell, a claim, a sweep, or a buy on an existing pool.
     function setTvlCaps(uint256 newPoolCap, uint256 newGlobalCap) external {
-        if (msg.sender != pauseGuardian) revert LaunchHookErrors.NotAuthorizedToUnpause();
-        if (newPoolCap > MAX_POOL_CAP || newGlobalCap > MAX_GLOBAL_CAP) revert LaunchHookErrors.CapAboveHardLimit();
-        uint256 floor_ = escrowedTotal;
-        if (newGlobalCap < floor_) newGlobalCap = floor_;
-        // S3-2 (gate round 5): direction is per write. A write at or above the permanent value is a
-        // raise and becomes permanent; a write below it is a lower and expires back to the
-        // permanent value, never to itself. The escrow floor cannot turn a lower into a lasting
-        // value: escrow never exceeds the permanent cap, so a floored lower is either below it
-        // (expires) or equal to it (no change).
-        if (newPoolCap >= _permanentCap(_poolCapBase, DEFAULT_POOL_CAP)) _poolCapBase = newPoolCap;
-        if (newGlobalCap >= _permanentCap(_globalCapBase, DEFAULT_GLOBAL_CAP)) _globalCapBase = newGlobalCap;
-        _poolCapSet = newPoolCap;
-        _globalCapSet = newGlobalCap;
-        uint64 expiry = uint64(block.timestamp) + CAP_LOWER_WINDOW;
-        capsExpiry = expiry;
-        emit LaunchHookEvents.TvlCapsSet(newPoolCap, newGlobalCap);
-        emit LaunchHookEvents.TvlCapsExpiry(expiry);
+        LaunchAdmin.setTvlCaps(_caps, newPoolCap, newGlobalCap, escrowedTotal, pauseGuardian);
     }
 
     /// @notice The effective per-pool cap (18-decimal units), bounding a graduation target at launch.
     function poolCap() public view returns (uint256) {
-        return _effectiveCap(_poolCapSet, _poolCapBase, DEFAULT_POOL_CAP);
+        return _effectiveCap(_caps.poolSet, _caps.poolBase, DEFAULT_POOL_CAP);
     }
 
     /// @notice The effective global cap (18-decimal units) on the normalised sum of bonding escrow.
     function globalCap() public view returns (uint256) {
-        return _effectiveCap(_globalCapSet, _globalCapBase, DEFAULT_GLOBAL_CAP);
+        return _effectiveCap(_caps.globalSet, _caps.globalBase, DEFAULT_GLOBAL_CAP);
     }
 
     /// @dev Inside the window the written value holds. Outside it a value under the default reads as
     ///      the default, so a lowered cap can never outlive the pause bound and a clone (storage 0,
     ///      expiry 0) reads the default.
     function _effectiveCap(uint256 set, uint256 base, uint256 dflt) internal view returns (uint256) {
-        if (block.timestamp < capsExpiry) return set;
+        if (block.timestamp < _caps.expiry) return set;
         return _permanentCap(base, dflt);
     }
 
