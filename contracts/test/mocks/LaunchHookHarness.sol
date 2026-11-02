@@ -2,6 +2,7 @@
 pragma solidity 0.8.26;
 
 import {LaunchHook} from "../../src/LaunchHook.sol";
+import {Launch} from "../../src/types/Launch.sol";
 import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
 import {PoolKey} from "v4-core/types/PoolKey.sol";
 import {PoolId} from "v4-core/types/PoolId.sol";
