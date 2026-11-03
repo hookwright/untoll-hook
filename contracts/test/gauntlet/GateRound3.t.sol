@@ -24,6 +24,7 @@ import {LaunchToken} from "../../src/token/LaunchToken.sol";
 import {TokenFactory} from "../../src/token/TokenFactory.sol";
 import {LaunchHook} from "../../src/LaunchHook.sol";
 import {ILaunchHook} from "../../src/interfaces/ILaunchHook.sol";
+import {MockHookToken} from "../mocks/MockHookToken.sol";
 import {LaunchHookErrors} from "../../src/interfaces/Errors.sol";
 
 /// @dev A quote with no decimals() at all.
@@ -386,5 +387,44 @@ contract GateRound3Test is LaunchPoolBase {
         uint256 f0 = _booked(poolId);
         _swap(key, bob, _buyDir(key, launchToken), -int256(1 ether));
         assertEq(_booked(poolId) - f0, 0.01 ether, "a filled graduated buy pays 1.00% of the specified quote");
+    }
+
+    // ============================================ verifier A: owner footgun (setHookToken one-shot)
+    function test_VA_setHookToken_deadAddressRevertsInvalidHookToken() public {
+        vm.expectRevert(LaunchHookErrors.InvalidHookToken.selector);
+        hook.setHookToken(address(0xB0B0)); // no code
+        vm.expectRevert(LaunchHookErrors.InvalidHookToken.selector);
+        hook.setHookToken(address(quote)); // has code, no isActive(): not an IHookToken
+        assertEq(address(hook.hookToken()), address(0), "a refused token must leave the slot unset");
+        // the slot is still open, so launches still work and a real impl can still be wired
+        factory.launch(Currency.wrap(address(quote)), "V", "V", _p(uint96(TARGET)));
+    }
+
+    function test_VA_setHookToken_realImplSucceedsOnceThenReverts() public {
+        MockHookToken real = new MockHookToken();
+        hook.setHookToken(address(real));
+        assertEq(address(hook.hookToken()), address(real));
+        address second = address(new MockHookToken());
+        vm.expectRevert(LaunchHookErrors.AlreadyInitialized.selector);
+        hook.setHookToken(second);
+        factory.launch(Currency.wrap(address(quote)), "V2", "V2", _p(uint96(TARGET)));
+    }
+
+    // Verifier A CANNOT DETERMINE closed: guardian setTvlCaps(1,1) on a live pool. Behaviour: it
+    // never blocks or caps trades on an existing pool; global cap is floored at escrow held; the
+    // pool cap of 1 wei makes every NEW launch revert CurveSlopeRoundsToZero.
+    function test_VA_guardianSetTvlCaps_1_1_existingPoolKeepsTrading_newLaunchRefused() public {
+        _swap(key, alice, _buyDir(key, launchToken), -int256(4 ether));
+        uint256 held = hook.escrowedTotal();
+        vm.prank(pauseGuardian);
+        hook.setTvlCaps(1, 1);
+        assertEq(hook.globalCap(), held, "global cap not floored at escrow held");
+        assertEq(hook.poolCap(), 1);
+        _swap(key, bob, _buyDir(key, launchToken), -int256(12 ether)); // existing pool still buys and graduates
+        assertEq(uint256(hook.phaseOf(poolId)), uint256(ILaunchHook.Phase.Graduated), "existing pool blocked");
+        _swap(key, alice, !_buyDir(key, launchToken), -int256(LaunchToken(launchToken).balanceOf(alice) / 2));
+        // a new launch is refused: its target is bounded to 1 wei, so the curve slope rounds to zero
+        vm.expectRevert(LaunchHookErrors.CurveSlopeRoundsToZero.selector);
+        factory.launch(Currency.wrap(address(quote)), "N1", "N1", _p(uint96(TARGET)));
     }
 }

@@ -24,6 +24,7 @@ library LaunchHookErrors {
     error InvalidCurveParams();
     error InvalidCreatorAllocation();
     error ZeroAddress();
+    error InvalidHookToken(); // setHookToken target has no code or does not answer isActive()
 
     // --- anti-sniper ---
     error PerWalletCapExceeded();

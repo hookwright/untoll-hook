@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.26;
 
+import {MockHookToken} from "../mocks/MockHookToken.sol";
 import {Test} from "forge-std/Test.sol";
 import {Deployers} from "@uniswap/v4-core/test/utils/Deployers.sol";
 import {IPoolManager} from "v4-core/interfaces/IPoolManager.sol";
@@ -92,7 +93,7 @@ contract DeployPathTest is Test, Deployers {
     /// bricked by the identical mechanism.
     function test_deployedThroughCreate2_ownerCanWireHookToken() public {
         LaunchHook hook = _deployThroughCreate2(operator);
-        address fakeHookToken = address(0xB0B0);
+        address fakeHookToken = address(new MockHookToken());
 
         vm.prank(operator);
         hook.setHookToken(fakeHookToken);

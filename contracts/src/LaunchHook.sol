@@ -408,6 +408,11 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
         if (msg.sender != deployOwner) revert LaunchHookErrors.NotAuthorizedToUnpause(); // owner-only
         if (address(hookToken) != address(0)) revert LaunchHookErrors.AlreadyInitialized();
         if (_hookToken == address(0)) revert LaunchHookErrors.ZeroAddress();
+        // One-shot and unresettable, so refuse anything that is not a live IHookToken: it must have
+        // code and answer isActive() with one word. Otherwise every launch would revert forever.
+        if (_hookToken.code.length == 0) revert LaunchHookErrors.InvalidHookToken();
+        (bool ok, bytes memory ret) = _hookToken.staticcall(abi.encodeCall(IHookToken.isActive, ()));
+        if (!ok || ret.length != 32) revert LaunchHookErrors.InvalidHookToken();
         hookToken = IHookToken(_hookToken);
     }
 
