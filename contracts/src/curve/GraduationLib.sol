@@ -32,10 +32,10 @@ library GraduationLib {
     using CurrencySettler for Currency;
     using PoolIdLibrary for PoolKey;
 
-    /// @dev MUST equal LaunchHook._INSIDE_FLIP_SLOT: the hook's _beforeAddLiquidity reads it.
+    /// @dev THE ONE DECLARATION of the five transient slot keys (round 7, LOW-2). LaunchHook aliases
+    ///      these constants and declares no literal of its own, so the two can never split.
     bytes32 internal constant INSIDE_FLIP_SLOT = keccak256("untoll.launchhook.transient.insideFlip");
 
-    /// @dev MUST equal the hook's transient slots of the same names (round 6c, EIP-170).
     bytes32 internal constant SPLIT_LOCK_SLOT = keccak256("untoll.launchhook.transient.splitLock");
     bytes32 internal constant GRAD_FEE_SLOT = keccak256("untoll.launchhook.transient.gradFee");
     bytes32 internal constant GRAD_SWAP_SLOT = keccak256("untoll.launchhook.transient.gradSwap");

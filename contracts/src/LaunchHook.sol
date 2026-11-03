@@ -116,7 +116,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///         True ONLY inside the flip's own POL-seeding call, so beforeAddLiquidity can
     ///         whitelist the flip's own liquidity add while every external LP add/remove reverts.
     ///         Uses transient storage (EIP-1153, cancun) so it auto-clears at tx end.
-    bytes32 private constant _INSIDE_FLIP_SLOT = keccak256("untoll.launchhook.transient.insideFlip");
+    bytes32 private constant _INSIDE_FLIP_SLOT = GraduationLib.INSIDE_FLIP_SLOT;
 
     function _insideFlip() internal view returns (bool) {
         return TransientSlot.tload(TransientSlot.asBoolean(_INSIDE_FLIP_SLOT));
@@ -128,7 +128,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
 
     /// @notice STEADY-STATE reentrancy guard for the post-graduation splitter (spec 1.8,
     ///         invariant 16). Distinct from _insideFlip because the two states differ.
-    bytes32 private constant _SPLIT_LOCK_SLOT = keccak256("untoll.launchhook.transient.splitLock");
+    bytes32 private constant _SPLIT_LOCK_SLOT = GraduationLib.SPLIT_LOCK_SLOT;
 
     function _splitLock() internal view returns (bool) {
         return TransientSlot.tload(TransientSlot.asBoolean(_SPLIT_LOCK_SLOT));
@@ -148,13 +148,13 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///      correct for free: that swap enters _beforeSwap in Bonding, so no graduated fee is
     ///      collected, so the slot stays 0 and _afterSwap accrues 0 even though the phase flipped
     ///      mid-callback. Cleared on read.
-    bytes32 private constant _GRAD_FEE_SLOT = keccak256("untoll.launchhook.transient.gradFee");
+    bytes32 private constant _GRAD_FEE_SLOT = GraduationLib.GRAD_FEE_SLOT;
 
     function _gradFee() internal view returns (uint256) {
         return TransientSlot.tload(TransientSlot.asUint256(_GRAD_FEE_SLOT));
     }
 
-    bytes32 private constant _GRAD_SWAP_SLOT = keccak256("untoll.launchhook.transient.gradSwap");
+    bytes32 private constant _GRAD_SWAP_SLOT = GraduationLib.GRAD_SWAP_SLOT;
 
     function _gradSwap() internal view returns (bool v) {
         bytes32 slot = _GRAD_SWAP_SLOT;
@@ -178,7 +178,7 @@ contract LaunchHook is BaseCustomCurve, FeeRouter, ILaunchHook {
     ///      overflow (stored +1 so zero means "not a crossing swap"). _afterSwap checks the raw AMM
     ///      leg against it and refuses any other fill, so the graduated fee charged before the AMM
     ///      ran is always exactly the rate on what filled. Cleared on read.
-    bytes32 private constant _CROSS_SPEC_SLOT = keccak256("untoll.launchhook.transient.crossSpec");
+    bytes32 private constant _CROSS_SPEC_SLOT = GraduationLib.CROSS_SPEC_SLOT;
 
     function _crossSpec() internal view returns (uint256) {
         return TransientSlot.tload(TransientSlot.asUint256(_CROSS_SPEC_SLOT));
