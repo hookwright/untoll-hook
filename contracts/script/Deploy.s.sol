@@ -86,21 +86,33 @@ contract Deploy is Script {
         require(deployOwner != address(0), "Deploy: deployOwner unset");
         console2.log("deploy owner (may wire the factory):", deployOwner);
 
+        // LINKED LIBRARIES, PINNED (round 7, LOW-1). LaunchHook's bytecode links five external
+        // libraries, and two of those link three more. Their addresses are baked into the hook's
+        // creation code, so they decide the mined hook address. Left to the tool, they land wherever
+        // the running forge version puts them (forge 1.7.1 happens to CREATE2 them at an implicit
+        // salt; older versions used the sender's nonce). Here every library is CREATE2-deployed
+        // through the canonical proxy at a FIXED salt, its address computed before anything is
+        // sent, and linked into the hook's creation code by hand. Same compiler output, same
+        // salts: same library addresses and the same hook address on any chain, from any nonce.
+        Libs memory libs = _libAddresses();
+        bytes memory hookCode = _hookCreationCode(libs);
+
         // Mine the implementation address OFF-broadcast (pure computation, no transaction).
         bytes memory hookArgs = abi.encode(IPoolManager(poolManager), treasury, pauseGuardian, deployOwner);
-        (address minedHook, bytes32 hookSalt) =
-            HookMiner.find(CREATE2_DEPLOYER, PERMS, type(LaunchHook).creationCode, hookArgs);
+        (address minedHook, bytes32 hookSalt) = HookMiner.find(CREATE2_DEPLOYER, PERMS, hookCode, hookArgs);
         console2.log("mined implementation address:", minedHook);
 
         vm.startBroadcast();
+
+        // 0. the linked libraries, dependency order, each skipped if already present.
+        _deployLibs(libs);
 
         // 1. token implementation (EIP-1167 clone target for LaunchToken).
         LaunchToken tokenImpl = new LaunchToken();
 
         // 2. the hook IMPLEMENTATION, CREATE2-deployed to the mined permission-encoded address.
         //    Its constructor self-validates, so this only succeeds at a correctly-mined address.
-        LaunchHook hookImpl =
-            new LaunchHook{salt: hookSalt}(IPoolManager(poolManager), treasury, pauseGuardian, deployOwner);
+        LaunchHook hookImpl = LaunchHook(_create2(hookSalt, bytes.concat(hookCode, hookArgs)));
         require(address(hookImpl) == minedHook, "Deploy: hook address mismatch");
 
         // 3. factory, wired to the hook implementation + the token clone target.
@@ -124,5 +136,137 @@ contract Deploy is Script {
         // broadcast and its sole writer is bound to the factory at the instant it exists. Nothing to
         // wire afterwards; it is already correct or the factory deploy reverted.
         console2.log("ReputationRegistry:", address(factory.registry()));
+    }
+
+    // ------------------------------------------------------------------ linked libraries (LOW-1)
+
+    struct Libs {
+        address bondingCurve;
+        address polMath;
+        address feeLib;
+        address launchAdmin;
+        address launchMath;
+        address launchInitLib;
+        address graduationLib;
+    }
+
+    struct Link {
+        string fqn;
+        address at;
+    }
+
+    /// @notice Fixed CREATE2 salt per library. Changing one moves that library and the hook.
+    function _salt(string memory name) internal pure returns (bytes32) {
+        return keccak256(bytes(string.concat("untoll.v1.lib.", name)));
+    }
+
+    function _bc() internal view returns (bytes memory) {
+        return _code("BondingCurve", new Link[](0));
+    }
+
+    function _pm() internal view returns (bytes memory) {
+        return _code("POLMath", new Link[](0));
+    }
+
+    function _fl() internal view returns (bytes memory) {
+        return _code("FeeLib", new Link[](0));
+    }
+
+    function _la() internal view returns (bytes memory) {
+        return _code("LaunchAdmin", new Link[](0));
+    }
+
+    function _lm(Libs memory l) internal view returns (bytes memory) {
+        Link[] memory k = new Link[](1);
+        k[0] = Link("src/curve/BondingCurve.sol:BondingCurve", l.bondingCurve);
+        return _code("LaunchMath", k);
+    }
+
+    function _li(Libs memory l) internal view returns (bytes memory) {
+        Link[] memory k = new Link[](2);
+        k[0] = Link("src/curve/BondingCurve.sol:BondingCurve", l.bondingCurve);
+        k[1] = Link("src/curve/LaunchMath.sol:LaunchMath", l.launchMath);
+        return _code("LaunchInitLib", k);
+    }
+
+    function _gl(Libs memory l) internal view returns (bytes memory) {
+        Link[] memory k = new Link[](2);
+        k[0] = Link("src/curve/LaunchMath.sol:LaunchMath", l.launchMath);
+        k[1] = Link("src/curve/POLMath.sol:POLMath", l.polMath);
+        return _code("GraduationLib", k);
+    }
+
+    function _hookCreationCode(Libs memory l) internal view returns (bytes memory) {
+        Link[] memory k = new Link[](5);
+        k[0] = Link("src/admin/LaunchAdmin.sol:LaunchAdmin", l.launchAdmin);
+        k[1] = Link("src/curve/BondingCurve.sol:BondingCurve", l.bondingCurve);
+        k[2] = Link("src/curve/GraduationLib.sol:GraduationLib", l.graduationLib);
+        k[3] = Link("src/curve/LaunchInitLib.sol:LaunchInitLib", l.launchInitLib);
+        k[4] = Link("src/fees/FeeLib.sol:FeeLib", l.feeLib);
+        return _code("LaunchHook", k);
+    }
+
+    /// @notice Every library address, computed from its linked creation code and fixed salt.
+    function _libAddresses() internal view returns (Libs memory l) {
+        l.bondingCurve = _addr("BondingCurve", _bc());
+        l.polMath = _addr("POLMath", _pm());
+        l.feeLib = _addr("FeeLib", _fl());
+        l.launchAdmin = _addr("LaunchAdmin", _la());
+        l.launchMath = _addr("LaunchMath", _lm(l));
+        l.launchInitLib = _addr("LaunchInitLib", _li(l));
+        l.graduationLib = _addr("GraduationLib", _gl(l));
+        console2.log("lib BondingCurve:", l.bondingCurve);
+        console2.log("lib POLMath:", l.polMath);
+        console2.log("lib FeeLib:", l.feeLib);
+        console2.log("lib LaunchAdmin:", l.launchAdmin);
+        console2.log("lib LaunchMath:", l.launchMath);
+        console2.log("lib LaunchInitLib:", l.launchInitLib);
+        console2.log("lib GraduationLib:", l.graduationLib);
+    }
+
+    function _deployLibs(Libs memory l) internal {
+        require(_create2(_salt("BondingCurve"), _bc()) == l.bondingCurve, "Deploy: BondingCurve");
+        require(_create2(_salt("POLMath"), _pm()) == l.polMath, "Deploy: POLMath");
+        require(_create2(_salt("FeeLib"), _fl()) == l.feeLib, "Deploy: FeeLib");
+        require(_create2(_salt("LaunchAdmin"), _la()) == l.launchAdmin, "Deploy: LaunchAdmin");
+        require(_create2(_salt("LaunchMath"), _lm(l)) == l.launchMath, "Deploy: LaunchMath");
+        require(_create2(_salt("LaunchInitLib"), _li(l)) == l.launchInitLib, "Deploy: LaunchInitLib");
+        require(_create2(_salt("GraduationLib"), _gl(l)) == l.graduationLib, "Deploy: GraduationLib");
+    }
+
+    function _addr(string memory name, bytes memory code) internal pure returns (address) {
+        return vm.computeCreate2Address(_salt(name), keccak256(code), CREATE2_DEPLOYER);
+    }
+
+    /// @notice Creation code from the compiled artifact with every link placeholder replaced.
+    ///         Refuses code that still carries an unresolved library placeholder.
+    function _code(string memory name, Link[] memory links) internal view returns (bytes memory) {
+        string memory json = vm.readFile(string.concat("out/", name, ".sol/", name, ".json"));
+        string memory obj = vm.parseJsonString(json, ".bytecode.object");
+        for (uint256 i; i < links.length; i++) {
+            string memory ph =
+                string.concat("__$", _slice(vm.toString(keccak256(bytes(links[i].fqn))), 2, 36), "$__");
+            require(vm.contains(obj, ph), string.concat("Deploy: no placeholder for ", links[i].fqn));
+            obj = vm.replace(obj, ph, _slice(vm.toString(links[i].at), 2, 42));
+        }
+        require(!vm.contains(obj, "__$"), string.concat("Deploy: unlinked library left in ", name));
+        return vm.parseBytes(obj);
+    }
+
+    function _slice(string memory s, uint256 from, uint256 to) internal pure returns (string memory) {
+        bytes memory b = bytes(s);
+        bytes memory o = new bytes(to - from);
+        for (uint256 i = from; i < to; i++) {
+            o[i - from] = b[i];
+        }
+        return string(o);
+    }
+
+    /// @notice CREATE2 through the canonical proxy; a no-op when the code is already there.
+    function _create2(bytes32 salt, bytes memory init) internal returns (address a) {
+        a = vm.computeCreate2Address(salt, keccak256(init), CREATE2_DEPLOYER);
+        if (a.code.length != 0) return a;
+        (bool ok,) = CREATE2_DEPLOYER.call(abi.encodePacked(salt, init));
+        require(ok && a.code.length != 0, "Deploy: CREATE2 failed");
     }
 }
